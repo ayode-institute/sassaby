@@ -1,0 +1,668 @@
+<!--
+© 2024–2026 ĀYŌDÈ: Organization for the Advancement of Youth through Opportunities in Digital Education.
+SPDX-License-Identifier: MIT
+
+Licensed under the MIT License. See LICENSE in the repository root.
+https://ayode.institute
+-->
+
+# Sassaby
+
+Sassaby is a Linux filesystem implemented in Go with FUSE that exposes JSON Lines (JSONL) storage as ordinary files, with paths for addressing individual records and arbitrarily nested JSON values.
+
+![A sassaby on the floodplain of the Okavango Delta, Botswana](https://upload.wikimedia.org/wikipedia/commons/thumb/f/f8/Tsessebe_%28Botswana%29.jpg/960px-Tsessebe_%28Botswana%29.jpg)
+
+*A sassaby (Damaliscus lunatus lunatus), the southern African tsessebe, on the floodplain of the Okavango Delta in northern Botswana. Photograph: Paulmaz, CC BY-SA 3.0, via [Wikimedia Commons](https://commons.wikimedia.org/wiki/File:Tsessebe_%28Botswana%29.jpg).*
+
+**Status: initial implementation.** The Go storage engine and go-fuse adapter implement the interface below. Unit, race-detector, protocol-dispatch, and opt-in real-mount tests are included. Read the implementation limits below before using this first version with valuable data.
+
+## Contents
+
+- [Records are the caller's business](#records-are-the-callers-business)
+- [Build and install](#build-and-install)
+- [Tests](#tests)
+- [Implementation layout](#implementation-layout)
+- [Mounting and backing storage](#mounting-and-backing-storage)
+- [Naming and path grammar](#naming-and-path-grammar)
+- [Directory listings](#directory-listings)
+- [JSON values and canonicalization](#json-values-and-canonicalization)
+- [Metadata and versions](#metadata-and-versions)
+- [Reads](#reads)
+- [Record count and atomic append helpers](#record-count-and-atomic-append-helpers)
+- [First and last positions and records](#first-and-last-positions-and-records)
+- [Writes and record creation](#writes-and-record-creation)
+- [Conditional operations and concurrency](#conditional-operations-and-concurrency)
+- [Commit lifecycle and durability](#commit-lifecycle-and-durability)
+- [Deletion, rename, and touch](#deletion-rename-and-touch)
+- [Symbolic and hard links](#symbolic-and-hard-links)
+- [Error summary](#error-summary)
+- [Implementation limits and operational contract](#implementation-limits-and-operational-contract)
+- [Suggested acceptance coverage](#suggested-acceptance-coverage)
+- [Background references](#background-references)
+- [Checked writes and error diagnostics](#checked-writes-and-error-diagnostics)
+- [Versioning and support](#versioning-and-support)
+- [License and contribution policy](#license-and-contribution-policy)
+
+## Records are the caller's business
+
+Sassaby is a generic record store: it mounts a directory of JSON Lines files and
+exposes addressing, atomic publication and the storage guarantees below. It carries
+no record schema, no field vocabulary and no lifecycle rules of its own.
+
+A producer writes what it observed, in its own format, under its own subdirectory
+of the root it was given — and readers correlate by walking that tree. The record
+contracts, replay/joined views and conformance corpora belong to the projects that
+produce and consume them, not to the store.
+
+### Declared secrets are refused at the write boundary
+
+The store is the one place every write passes through, so it is where the fleet's
+rule that no declared secret is ever persisted is enforced:
+
+```bash
+sassaby mount ~/sassaby/registry --source ./store \
+  --redact-env GH_TOKEN --redact-env MODELROUTER_AUTH_TOKEN
+```
+
+`--redact-env NAME` resolves NAME from the launching environment; `--redact-value
+LABEL=VALUE` supplies a literal. A write whose bytes contain one is refused — the
+store never rewrites content, so a writer's own digest stays valid — and the refusal
+names the file and the secret's label. Values shorter than eight characters are
+ignored, because a redactor that mangles innocent text gets switched off. The
+`redact` package is public and generic, so a writer that seals a record can redact
+before sealing with the same implementation.
+
+## Build and install
+
+Requirements: Linux, Go 1.26 or newer, `fusermount3`, and an accessible `/dev/fuse`. No C compiler or libfuse development headers are needed for the executable.
+
+```bash
+./install.sh --check        # report prerequisites; no changes
+./install.sh --dry-run      # describe installation; no changes
+./install.sh                # install missing prerequisites, test, build, install
+```
+
+The installer supports apt, dnf, pacman, zypper, and apk. Run it as your ordinary user; it invokes sudo only for system packages or loading the FUSE module. If distro Go is too old, it downloads an official Go distribution, verifies its published SHA-256 checksum, and installs it beneath `~/.local/lib/sassaby`. The executable goes to `~/.local/bin/sassaby`; override with `SASSABY_BIN_DIR`. Package/tool installation does not automatically grant a container access to the host FUSE device.
+
+Build manually:
+
+```bash
+go build -trimpath -o bin/sassaby ./cmd/sassaby
+./bin/sassaby mount ~/data --source ~/sassaby-store
+# In another terminal:
+mkdir -p ~/data/alpha/bravo
+printf '%s\n' '{"name":"Kelly"}' > ~/data/alpha/bravo/@charlie
+cat ~/data/alpha/bravo/'@charlie[0].name'
+fusermount3 -u ~/data
+```
+
+The daemon runs in the foreground and handles SIGINT/SIGTERM by unmounting. Source and mount directories are created if absent; neither may contain the other, and the mount point must be empty. Mounts are restricted to the mounting user; this version does not expose `allow_other`.
+
+Options:
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--source PATH` | Required | Backing root |
+| `--max-padding N` | `1048576` | Aggregate implicit filler entries per commit; zero disables gaps |
+| `--max-bytes N` | `67108864` | Maximum input or backing-file bytes, including persisted metadata |
+| `--debug` | Off | FUSE protocol tracing |
+
+The current engine stages writes and read snapshots in memory. The byte limit bounds individual handles/files, not total daemon memory. JSON nesting is limited to 1,024 containers for resource safety.
+
+## Tests
+
+```bash
+go test -race ./...                    # no mount required
+go vet ./...
+bash tests/install_test.sh           # mocked packages/downloads; requires Python 3
+SASSABY_FUSE_TEST=1 go test -race ./...  # actual temporary FUSE mounts
+```
+
+Live tests require `/dev/fuse`, `fusermount3`, Bash, and standard Linux utilities. Without the opt-in environment variable, live tests explicitly skip; protocol-dispatch tests still run. Temporary mounts are unmounted during test cleanup.
+
+## Implementation layout
+
+- `cmd/sassaby`: foreground mount command and argument validation.
+- `internal/jsonvalue`: strict JSON streams, duplicate-key and Unicode checks, exact-decimal canonical encoding.
+- `internal/reference`: filenames, selectors, and version syntax.
+- `internal/store`: serialized storage operations, staged handles, metadata/hash management, snapshots, atomic replacement, links, and namespace mutations.
+- `internal/mount`: go-fuse nodes, handles, and Linux integration tests.
+
+Directory inode identities derive from the backing device, inode and birth time,
+so kernel cache eviction preserves identity while replacement or recreation
+changes it. This requires Linux `statx` birth-time support on the backing
+filesystem; unsupported directory identity reads fail with `EOPNOTSUPP`.
+Ordinary child writes, metadata updates and directory renames preserve identity.
+No lifetime directory-identity cache is retained. Virtual JSONL selectors keep
+their existing independent inode behavior.
+
+The daemon takes an exclusive advisory lock on the backing root to prevent a second cooperating Sassaby instance from mounting the same source. External writers do not participate in that lock.
+
+## Mounting and backing storage
+
+```bash
+sassaby mount ~/data --source ~/sassaby-store
+```
+
+`--source` is required and identifies the backing storage root. The mount point is `~/data` in this example. Relative directory paths map directly beneath the backing root.
+
+| Virtual path | Backing path |
+|---|---|
+| `~/data/alpha/bravo` | `~/sassaby-store/alpha/bravo` |
+| `~/data/alpha/bravo/@charlie` | `~/sassaby-store/alpha/bravo/@charlie.jsonl` |
+
+Directories use `/` as the separator. Virtual JSONL files have a required `@` prefix and no filename extension. The backing filename appends `.jsonl`.
+
+FUSE permits user mounts when the host has the necessary FUSE support and mount helper configured. Mount permissions and host configuration still apply. Mount options are documented above.
+
+## Naming and path grammar
+
+- Directory names match `[A-Za-z0-9_-]+`. Dots remain reserved for field references.
+  For example, `alpha-host/20261126/183605s001122Z-123-worker` is a valid directory path.
+- Base virtual filenames match `@[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?`. Hyphens are allowed inside the name (for example, `@Pets-2` or `@2026-11-26`), including consecutive hyphens, but not at the beginning or end. Uppercase letters and digits are allowed anywhere after `@`, including a leading digit (for example, `@Pets2` or `@2026`). Names are case-sensitive: `@Pets2` and `@pets2` are distinct files.
+- Currently, `@` is the only supported file type and always denotes JSONL.
+- Invalid file or directory names return `EINVAL`.
+- `@`, `=`, `[`, and `]` are reserved syntax, not literal characters permitted inside user names or object keys.
+- Object keys additionally forbid `/` anywhere and `_` as their leading character. Leading underscores are reserved for system use at every nesting depth.
+- Empty object keys are allowed.
+- Object keys may contain spaces, dots, Unicode, and escaped control characters, subject to the restrictions above. Interior underscores are allowed.
+- Restrictions apply to decoded keys: JSON escapes do not bypass them.
+
+Paths compose the following selectors:
+
+| Path | Meaning |
+|---|---|
+| `@charlie` | Entire JSONL data file |
+| `@charlie._count` | Read-only record count, followed by metadata |
+| `@charlie[_count]` | Write one new record at the current end |
+| `@charlie._first` | Read-only first data-record position (`0`) |
+| `@charlie._last` | Read-only last data-record position (`count - 1`) |
+| `@charlie[_first]` | First data record |
+| `@charlie[_last]` | Last data record |
+| `@charlie[_last].dataValue` | Key `dataValue` in the last data record |
+| `@charlie[3]` | Fourth data record |
+| `@charlie[3].delta` | Key `delta` in that record |
+| `@charlie[3].pets[0].name` | Nested array element and key |
+| `@charlie[3]["first.name"]` | Literal key `first.name` |
+| `@charlie[3]["full name"]` | Literal key containing a space |
+| `@charlie[3][""]` | Empty key |
+| `@charlie[3].name=TOKEN` | Reference with an expected file version |
+
+The first index selects a JSONL record; subsequent indices select array elements. Indices are nonnegative decimal integers. Leading zeros are allowed: `[003]` means `[3]`. Negative indices return `ENOENT`. Other malformed selector syntax returns `EINVAL`.
+
+Dot keys match `[A-Za-z][A-Za-z0-9_]*`, including camelCase names such as `dataValue`. Other allowed keys require a bracket selector containing a JSON string, with JSON escaping. For example, `["first\nname"]` addresses a key containing a newline. Reserved symbols remain prohibited even in quoted keys.
+
+Quote selectors in shell commands to prevent bracket wildcard expansion. A version separator `=` following a filename needs no escaping:
+
+```bash
+cat "$HOME/data/alpha/bravo/"'@charlie[3]["first.name"]'
+```
+
+Do not put `~` inside single quotes and expect home-directory expansion.
+
+## Directory listings
+
+Directories expose subdirectories and base JSONL files only:
+
+```text
+ls ~/data/alpha
+bravo
+
+ls ~/data/alpha/bravo
+@charlie
+```
+
+`@charlie` is a regular virtual file, not a directory. Indexed and nested selectors are directly addressable but are not enumerated by `ls`. Use `cat`, `head`, `tail`, or JSON tools to explore contents.
+
+Unsupported backing entries, such as `notes.txt` or directory `Alpha`, are hidden from listings and left untouched. Hidden entries still count when deciding whether a backing directory is empty.
+
+## JSON values and canonicalization
+
+Each data record may be any valid JSON value: object, array, string, number, boolean, or `null`. Nested arrays and objects are supported without a fixed schema.
+
+Sassaby never accepts invalid JSON through writes. Strings require double quotes and correct escaping. Duplicate object keys at any depth are rejected with `EINVAL`. Invalid user keys are likewise rejected.
+
+Canonicalization follows these rules:
+
+1. Sort object keys recursively by Unicode code point, case-sensitively and independently of locale.
+2. Remove insignificant whitespace.
+3. Preserve array order and JSONL record order.
+4. Decode equivalent string escapes and serialize consistently using UTF-8 and required JSON escapes.
+5. Preserve Unicode sequences: do not apply NFC or other Unicode normalization. For example, `"\u00e9"` and `"e\u0301"` remain distinct.
+6. Reject lone Unicode surrogates with `EINVAL`; accept valid surrogate pairs.
+7. Preserve exact decimal numeric values without binary floating-point rounding.
+8. Normalize equivalent number spellings: `1`, `1.0`, and `1e0` become `1`; negative zero becomes `0`.
+9. Use ordinary decimal notation for nonzero values with `10^-6 <= abs(value) < 10^21`; use deterministic scientific notation outside that range.
+10. Store one canonical value per line, terminated by LF. Canonical output has no BOM.
+
+Examples:
+
+| Input | Canonical data |
+|---|---|
+| `{ "z": 1.00, "a": "\u0061" }` | `{"a":"a","z":1}` |
+| `1e-6` | `0.000001` |
+| `0.0000001` | `1e-7` |
+| `1e21` | `1e21` |
+
+Use strings when spelling matters: `"1.0"` and `"1.00"` remain different.
+
+Write input may contain pretty-printed JSON and successive JSON values. Blank lines and other JSON whitespace are ignored. An initial UTF-8 BOM is accepted and stripped; CRLF is accepted and normalized. These permissions concern input formatting, not unescaped control characters inside strings.
+
+## Metadata and versions
+
+Every successful read ends with a JSON system record:
+
+```json
+{"_metadata":{"fileVersion":"TOKEN"}}
+```
+
+The token is an opaque content hash; the public interface has no algorithm prefix. It hashes the canonical data bytes, excluding the metadata record. This implementation uses SHA-256 encoded as 64 lowercase hexadecimal characters. Clients should still treat the token as opaque.
+
+Identical canonical data produces the same version. If contents change and later return to the identical canonical state, the original token returns too. This is a content version, not a monotonically increasing revision identifier.
+
+The metadata trailer is persisted in backing storage along with the canonical data. It is never counted as a data record or selected by an index. A zero-record file has no data lines but does have a metadata trailer in its persisted and readable representation.
+
+### Existing backing files
+
+On encountering a file without a usable final `_metadata.fileVersion`, Sassaby validates and canonicalizes its data, computes a version, and atomically persists the canonical data plus corrected metadata. A final metadata record missing a usable version is repaired, not treated as user data.
+
+If a usable final `_metadata.fileVersion` exists, Sassaby trusts it. Whole-file reads can return the backing file as-is, avoiding repeated parsing and hashing merely to check canonicality. Selector reads still need to locate and parse their selected data.
+
+**External editors must remove the metadata trailer whenever they alter backing data.** Retaining it leaves Sassaby trusting a potentially stale version. This is an explicit trust contract, not automatic detection of arbitrary external changes. External in-place edits also bypass snapshot and locking guarantees.
+
+Malformed backing data encountered during validation or selection returns `EIO`; partial updates are rejected. A valid whole-file replacement can repair it. Users can inspect source bytes by reading backing storage directly. Trusting a marked file means Sassaby does not proactively discover every malformed external edit on a whole-file read.
+
+## Reads
+
+Whole-file reads return canonical records followed by metadata:
+
+```jsonl
+{"name":"Kelly"}
+{"name":"Juniper"}
+{"_metadata":{"fileVersion":"TOKEN"}}
+```
+
+A selected string returns its JSON encoding, including quotes:
+
+```bash
+cat 'alpha/bravo/@charlie[0].name'
+```
+
+```jsonl
+"Kelly"
+{"_metadata":{"fileVersion":"TOKEN"}}
+```
+
+Selected arrays and objects are serialized on one line. Clients can pretty-print externally, for example with `jq`. A selected `null` returns `null`; it is not absence.
+
+Missing records, missing keys, out-of-range array indices, and invalid traversal through an existing scalar or wrong container shape return `ENOENT`. For example, with `{"delta":42}`, `.delta` returns `42`, while `.delta.name` is not found.
+
+Reported sizes from `stat` and directory listings include the metadata trailer and match the readable output, including for selectors.
+
+Each open reader retains a consistent snapshot: data and metadata describe the same version. An open backing-file descriptor can supply this snapshot when all Sassaby mutations use replacement rather than in-place changes. Existing readers finish even after replacement or deletion; new opens after deletion return `ENOENT`.
+
+## Record count and atomic append helpers
+
+```bash
+cat ~/sassaby/alpha/bravo/@pets._count
+printf '%s\n' null > ~/sassaby/alpha/bravo/'@pets[_count]'
+# Checked commit errors, including version conflicts:
+printf '%s\n' '{"name":"julia"}' | sassaby write ~/sassaby/alpha/bravo/'@pets[_count]'
+```
+
+`@pets._count` returns the number of data records as a JSON integer, then
+metadata for the same snapshot. The metadata trailer itself is not counted:
+
+```jsonl
+4
+{"_metadata":{"fileVersion":"TOKEN"}}
+```
+
+An existing empty file has count zero. Reading the count of a missing file
+returns `ENOENT`. Writes and deletion of `._count` return `EROFS`.
+
+`@pets[_count]` accepts exactly one JSON value after stripping optional trailing
+metadata. It resolves the end index at commit under the store's mutation lock,
+so concurrent writers append separate records without overwriting each other.
+A missing file starts with zero records; successful writes create the file. Parent directories must already exist
+(use `mkdir -p`). No padding is needed. Empty input, multiple values,
+or invalid JSON return `EINVAL` without modifying the file. Use `>` with this
+helper; `>>` / `sassaby write --append` remain reserved for whole-file paths.
+
+Reading, statting, or deleting `[_count]` returns `ENOENT`: it denotes the next
+record, which does not exist yet. A repeated flush/fsync with no new writes does
+not append again. Each new committed write through this helper appends at the
+then-current end.
+
+Both helpers accept `=TOKEN`. Count reads check the version of their snapshot;
+append writes check the whole-file version at open and again at commit. If a
+concurrent writer changes that version, the conditional append returns `ESTALE`
+instead of appending. A version precondition on a missing file also returns
+`ESTALE`.
+
+These helpers apply only directly to a JSONL base filename. Nested forms such
+as `@pets[0]._count` or `@pets[_count].name` are rejected with `EINVAL`.
+They are synthetic paths and are not added to directory listings. Renaming
+helpers and changing their permissions or timestamps are unsupported
+(`EOPNOTSUPP`). User object keys beginning with `_` remain prohibited.
+
+## First and last positions and records
+
+`@table._first` returns the JSON integer `0`; `@table._last` returns the
+zero-based position of the last data record, `count - 1`. Each includes the
+normal metadata trailer for that snapshot. They return positions, not records.
+Writes and deletion of these dot helpers return `EROFS`.
+
+`@table[_first]` and `@table[_last]` select the corresponding data record.
+Bracket forms compose with ordinary selectors, for example
+`@table[_last].dataValue` or `@table[_first].items[0]`. Selection follows JSONL
+file order, not a timestamp sort, and excludes the metadata trailer. A `null`
+record still has a position. A single-record table has both positions equal
+to `0`. All four forms return `ENOENT` for empty or missing tables.
+
+Each new open resolves against the current table; existing readers retain
+their data and metadata snapshot. Bracket-selector writes and deletion behave
+like ordinary selectors, but resolve the position under the mutation lock at
+commit time. They require an existing, nonempty table; use `[_count]` to append.
+If the table becomes empty before a staged write commits, the commit returns
+`ENOENT`. An unconditional write may target a different record after an append
+or deletion. All four forms accept `=TOKEN`, with the usual snapshot and commit
+version checks (`ESTALE` on mismatch, including a versioned missing table).
+
+These helpers apply only at the table level. Dot position helpers are terminal;
+`@table._last.dataValue`, `@table[0]._first`, and `@table[0][_last]` return
+`EINVAL`. Synthetic helper paths are absent from directory listings; renaming
+them or changing their permissions or timestamps returns `EOPNOTSUPP`.
+
+## Writes and record creation
+
+```bash
+mkdir -p alpha/bravo
+printf '%s\n' '{"name":"Kelly"}' > 'alpha/bravo/@charlie'
+printf '%s\n' '"Juniper"' > 'alpha/bravo/@charlie[0].name'
+```
+
+- Whole-file writes replace all data records.
+- Ordinary selector writes replace exactly one selected value; `[_count]` appends one new record.
+- Missing keys and intermediate containers are created.
+- Existing intermediate values are replaced with the container needed to satisfy the reference. Writing `"Alice"` to `.delta.name` over `{"delta":42}` yields `{"delta":{"name":"Alice"}}`.
+- Writes beyond the end extend JSONL records or nested arrays, padding skipped entries with `null`.
+- Missing backing files are created automatically. Parent directories must already exist; missing parents return `ENOENT`. Use `mkdir -p` to create them.
+- If an actual regular file occupies a required parent-directory component, return `ENOTDIR`; do not replace that file with a directory.
+- Input with invalid JSON, duplicate keys, or prohibited keys returns `EINVAL` without committing any changes.
+
+Selector writes require exactly one value after metadata stripping. Two values are rejected; a single array containing two values is accepted.
+
+### Metadata stripping and empty input
+
+A trailing system metadata record is stripped from write input. Its version is **not** a precondition. Only the destination path's `=TOKEN` establishes a precondition.
+
+After stripping metadata and ignoring formatting whitespace:
+
+| Input/operation | Result |
+|---|---|
+| No values, whole-file replacement | Zero data records |
+| No values, append to existing file | No added records |
+| No values, append to nonexistent file | Create an empty versioned file; parents must exist |
+| No values, selector write | `EINVAL` |
+
+This supports reading and writing back a file without persisting duplicate metadata records.
+
+### Padding limit
+
+The default maximum is **1 Mi entries (1,048,576)** of implicit filler per write, configurable at mount time. This is an entry count, not a byte allowance. Count padding across the entire operation, including JSONL and all nested arrays. Exceeding the limit returns `EFBIG` and changes nothing.
+
+### Appends
+
+```bash
+printf '%s\n' '{"name":"Kelly"}' >> '@charlie'
+```
+
+Appends are supported for whole JSONL files only. Selector appends are rejected. Parse and validate all staged values before appending anything: one invalid or incomplete value rejects the entire commit with `EINVAL`.
+
+After a successful append `fsync`, additional writes on that handle append only newly staged input. Already committed input is not appended twice.
+
+## Conditional operations and concurrency
+
+Append `=TOKEN` to a file reference to require a particular whole-file version:
+
+```bash
+cat '@charlie[0].name=TOKEN'
+printf '%s\n' '"Juniper"' > '@charlie[0].name=TOKEN'
+printf '%s\n' '"Kelly"' >> '@charlie=TOKEN'
+rm '@charlie[0]=TOKEN'
+mv '@charlie=SOURCE_TOKEN' '@delta=DESTINATION_TOKEN'
+```
+
+- Read, replacement, append, deletion, and whole-file rename preconditions are supported.
+- A mismatch returns `ESTALE` and changes nothing.
+- A precondition on a nonexistent file also returns `ESTALE`.
+- An empty token after `=` returns `EINVAL`.
+- Directory version specifiers return `EINVAL` in this version.
+- Validate syntax first, then version, then resolve selectors. A stale reference returns `ESTALE` even if its selected entry is now missing.
+- Compare the version and perform the mutation under the same logical-file lock. Source/destination rename checks must be coordinated with the move.
+- Unconditional mutations apply to the latest state at commit time. Independent key changes are preserved; conflicting changes follow commit order. Whole-file replacement replaces everything.
+- Indices are positions, not stable record IDs. An unconditional indexed mutation can target a different record after a preceding deletion shifts indices. Version preconditions detect these stale-state conflicts.
+
+A successful conditional commit advances that open handle's expected version to the version it produced. Further commits can proceed if nobody else changes the file. A failed conditional commit never silently advances the expected version: after `ESTALE`, reread and reopen with a fresh token. Preserve staged input until the failed handle closes.
+
+If a file existed at writer-open time and is deleted before commit, reject with `ESTALE` rather than recreating it. This initial implementation also returns `ESTALE` if that logical target is renamed while a writer remains open.
+
+## Commit lifecycle and durability
+
+Writes may arrive in multiple chunks. Stage them privately until close or explicit `fsync`, then validate and commit the complete input.
+
+- Failed commits leave existing data and namespace unchanged, including any files or padding that would otherwise have been created.
+- An unsuccessful `fsync` retains staged input for correction and retry.
+- A successful `fsync` marks the staged state committed. Close without additional writes does not commit again.
+- Close-time errors must be surfaced using appropriate FUSE flush handling; FUSE release errors cannot serve as the commit error channel.
+- Callers must check close/flush/fsync errors. Duplicated descriptors require careful lifecycle handling.
+- Successful commits are durable by default: sync prepared data and metadata, publish the replacement, and sync affected directories before reporting success.
+
+Atomic replacement keeps the metadata and data together and preserves open readers' snapshots. Existing ownership, permission bits, ACLs, and extended attributes are preserved; inability to preserve them aborts the update. New files and explicitly created directories honor the caller's umask.
+
+These are intended guarantees. In particular, failures occurring after publication need an explicit commit/recovery design; a sequence of renames alone is not a general multi-file transaction.
+
+## Deletion, rename, and touch
+
+| Operation | Behavior |
+|---|---|
+| Delete JSONL record | Remove it; shift later indices down |
+| Delete nested array element | Remove it; shift later indices down |
+| Delete object key | Remove the key |
+| Delete nonexistent selected entry | `ENOENT` |
+| Rename whole file | Supported; atomically replace existing destination |
+| Rename directory | Supported subject to ordinary directory constraints |
+| Move/rename involving selectors | Rejected in this version |
+| Missing rename destination parents | Return `ENOENT`; create parents explicitly before renaming |
+| Remove nonempty directory | `ENOTEMPTY` |
+| `touch` absent base file | Create empty versioned file |
+| `touch` existing base file | Update timestamps; content hash unchanged |
+
+Deleting an entry is not equivalent to writing `null`: `null` remains an existing value. Recursive removal through `rm -r` is a sequence of operations, not one atomic transaction. Unsupported hidden backing entries prevent directory deletion and are preserved.
+
+## Symbolic and hard links
+
+Create directory and whole-file aliases through the mount with ordinary `ln -s`:
+
+```bash
+mkdir -p ~/sassaby/alpha/bravo
+cd ~/sassaby
+ln -s alpha/bravo shortcut
+readlink shortcut
+rm shortcut                 # removes only the link; alpha/bravo remains
+ln -s alpha/bravo/@pets @alias
+rm @alias                   # removes only the link; @pets remains
+```
+
+Link names follow the directory or base-file naming rules. Plain names may link
+to directory paths, selected values, or read-only helpers; `@` names always
+link to whole tables. Plain names cannot alias whole tables, and `@` names cannot
+alias selected values. Selector/helper/version paths are not supported as link
+names. Selected targets may include `=TOKEN`; whole-table version targets and
+the write-only `[_count]` target are unsupported. Relative targets and absolute
+targets inside the current mount are accepted, including dangling targets.
+Targets outside the mount are rejected with `EACCES`. Parent directories for
+new links must exist. Existing names return `EEXIST`; links never overwrite them.
+
+Links are stored as real backing symlinks, translating whole-file targets to
+`.jsonl` names. Selected targets retain their virtual selector text and are
+resolved through the mounted filesystem on each open. Absolute mount targets are normalized to relative backing paths;
+`readlink` presents a relative virtual target. This keeps links usable after
+remounting at another mount point. Directory listings report links as links,
+including dangling links. Normal `mkdir`, `mkdir -p`, `ln -s`, `readlink`, `rm`,
+and `rmdir` work without placeholder directories.
+
+For a mount at `sassaby`, create a dynamic value alias with:
+
+```bash
+ln -s '@table[_last].dataValue' sassaby/mostRecentDataValue
+cat sassaby/mostRecentDataValue
+```
+
+The relative target starts in the link's containing directory: do not prepend
+another `sassaby/`. After appending a record, the next `cat` reads its `dataValue`
+and metadata. An already-open reader keeps its earlier snapshot. Removing or
+renaming the link leaves the table intact. If the table is empty or the selected
+field is missing, reading the link returns `ENOENT` until the value exists again.
+
+Backing-storage links follow these rules:
+
+- Follow symbolic links only when resolved targets remain inside the backing root; otherwise return `EACCES`.
+- Link loops return `ELOOP`.
+- Aliases share target locking and version state.
+- Writes through aliases update the target and preserve the symbolic link.
+- Reads through dangling links return `ENOENT`.
+- Unconditional writes through dangling whole-table links create the target within the backing root when its parents exist. Selected-value links follow their selector's creation rules; first/last selectors require a nonempty table. Conditional writes to a missing table return `ESTALE`.
+- Deleting a whole-file alias removes only the link. Deleting through a selector modifies the target.
+- A precondition on alias deletion checks the target version, then removes only the link.
+- Renaming an alias moves the link itself, not the target.
+- Relative link text is preserved during rename, even if resolution changes or the link becomes dangling. Access still enforces the backing-root boundary.
+- Reads of backing files with multiple hard links are supported, but mutations are rejected. This includes automatic canonicalization or metadata repair.
+
+Deleting directory links, dangling links, or loop links removes the link itself. Use `rm` or `unlink` for links; `rmdir` is for actual directories. Link resolution remains confined to the backing root.
+
+## Error summary
+
+These are errno values returned through the filesystem. The calling utility chooses its own process exit code; errno 2 (`ENOENT`) does not require a command such as `cat` to exit with code 2.
+
+| Error | Agreed uses |
+|---|---|
+| `ENOENT` | Missing entries; invalid read traversal; negative indices; dangling-link reads |
+| `EINVAL` | Malformed syntax; invalid names/JSON/keys; duplicate keys; selector value-count violations; empty version token; directory version specifier |
+| `ESTALE` | Version mismatch or missing versioned target; previously existing write target deleted before commit |
+| `EIO` | Malformed backing data encountered during validation or partial access |
+| `EFBIG` | Aggregate implicit padding exceeds configured limit |
+| `ENOTDIR` | Regular backing file blocks a required directory component |
+| `ENOTEMPTY` | Directory still contains entries, including hidden unsupported entries |
+| `EACCES` | Symbolic link resolves outside backing root |
+| `ELOOP` | Symbolic-link loop or excessive traversal |
+
+Selector renames return `EOPNOTSUPP`; selector appends return `EINVAL`; hard-link mutation rejection returns `EMLINK`.
+
+## Implementation limits and operational contract
+
+The initial implementation has the following explicit boundaries:
+
+- **Directories:** Missing directories return `ENOENT` and are never created by file writes, renames, or symlink creation. Create them explicitly with `mkdir -p`. There is no implicit-directory compatibility mode.
+- **Close versus duplicated descriptors:** FUSE sends flush requests for individual descriptor closes, without identifying the final close of a shared open description. The adapter uses `/proc/<pid>/fd` to avoid publishing Bash's preliminary empty redirection flush. Nonempty flushes are commit boundaries. Arbitrary duplicated/forked-handle transaction boundaries are not guaranteed; use a single descriptor and explicit `fsync` for reliable commit/error handling. Unreadable procfs or several independent opens of the same path in one process can make empty-flush detection ambiguous. Release discards staging; it never silently commits unreportable errors.
+- **Shell exit status:** sequential writes reject definitively invalid JSON during `write()`, so inputs such as bare `julia` produce an immediate shell error. Incomplete JSON, version conflicts, and other commit-time failures can still escape shell builtin exit-status reporting. Use `sassaby write` for checked writes. Rejected write/flush/fsync operations are logged to the daemon’s stderr even without `--debug`; repeated identical errors on a handle are suppressed.
+- **Crash recovery:** replacement files are synced before rename; affected directories are synced before success. Pre-publication failures clean up temporary files. A crash can leave hidden temporary files; there is no startup journal/recovery sweep yet. If a directory sync fails after publication, the new state may already be visible: the operation returns an error and further mutations are blocked until remount. It cannot truthfully promise rollback after that publication point.
+- **External backing edits:** edit only while unmounted, remove old metadata, and remount. Internal symlink resolution is constrained with root-relative filesystem operations, but concurrent external writers are outside the snapshot/locking contract. Marked files are trusted by design.
+- **Open writers and renames:** this implementation conservatively returns `ESTALE` after a target is renamed, deleted, or replaced by a namespace rename. Reads already opened keep their snapshot. This resolves the deferred writer-rename behavior conservatively rather than silently recreating the old path.
+- **Metadata/permission APIs:** ownership, mode, ACLs, and xattrs are preserved on replacements. `chmod` and timestamps are supported for base files; arbitrary ownership changes and mounted xattr editing are not exposed. Multiuser mounts are not enabled. Synthetic file ACL authorization is not advertised as a multiuser interface.
+- **Performance:** committed file versions are trusted without reparsing or rehashing whole-file reads, but this first implementation still reads file bytes into memory. Selector reads currently parse the file, rather than maintaining an index. Operations are serialized within the store for correctness; per-file parallel commit optimization is deferred.
+
+String encoding follows Go's JSON encoder with HTML escaping disabled (required JSON escapes and deterministic escapes for U+2028/U+2029 remain). Scientific notation uses lowercase `e`, no plus sign, no leading exponent zeros, one nonzero digit before the decimal point, and no trailing fractional zeros. Zero is `0`. The hash input is the canonical data lines including each terminating LF; zero records hash the empty byte sequence.
+
+There is no general user-facing multi-file transaction API in this version.
+
+## Suggested acceptance coverage
+
+Implemented tests cover the core cases below; crash fault injection and every possible permissions/filesystem failure are not yet exhaustively covered:
+
+- Path mapping, naming, quoted selectors, nested traversal, missing entries, and precise error precedence.
+- Every JSON value type; duplicate/reserved keys; Unicode escapes and surrogates; exact-decimal canonicalization; deterministic ordering and hashes.
+- Whole-file/selector reads with metadata, zero-record files, metadata stripping, and backing metadata initialization/repair.
+- Nested writes and replacement, aggregate null padding limits, pretty-printed multi-value input, and all-or-nothing validation.
+- Conditional reads and mutations, concurrent independent updates, index shifts, same-content versions, and conditional rename checks.
+- Snapshot reads during replacement/deletion; chunked writes; fsync retries; repeated flushes; append commits without duplication.
+- Missing-parent rejection, explicit directory creation, symlink lifecycle, failed-operation cleanup, durability/recovery fault injection, and permission/ACL/xattr preservation.
+- Symlink boundaries and aliases, dangling links, loops, relative-link moves, and hard-link mutation rejection.
+- Real shell integration using cat, redirection, append, rm, mv, touch, stat, and directory listings—not just direct callback tests.
+
+## Background references
+
+- [libfuse](https://github.com/libfuse/libfuse)
+- [Linux FUSE documentation](https://docs.kernel.org/filesystems/fuse/fuse.html)
+- [Linux rename semantics](https://man7.org/linux/man-pages/man2/rename.2.html)
+
+
+## Checked writes and error diagnostics
+
+Shell quotes are removed before data reaches Sassaby. Thus, `echo 'julia'`
+sends invalid JSON; the JSON string must include double quotes:
+
+```sh
+printf '%s\n' '"julia"' | sassaby write ~/sassaby/alpha/bravo/'@pets[3].name'
+printf '%s\n' '{"name":"kelly"}' | sassaby write --append ~/sassaby/alpha/bravo/'@pets'
+```
+
+`sassaby write [--append] [--max-bytes N] PATH` reads standard input,
+validates it before opening the mounted path, then checks write, fsync, and
+close errors. Success exits zero; a rejected operation exits nonzero with an
+explanation on stderr. The default input limit is 64 MiB; the mount's own
+limits also apply. Append is allowed only for whole files. Filename version
+preconditions (`=VERSION`) work as with shell redirection.
+
+Ordinary shell redirection remains supported. Sequential input is checked
+as it arrives, but incomplete valid prefixes are allowed so programs can
+write JSON across multiple system calls. Final validation happens at commit.
+For example, a lone `{` cannot be rejected until the writer finishes.
+Some shell builtins ignore close errors, so their exit status cannot reliably
+confirm such a write. Seek-based edits are also validated at commit.
+
+The daemon logs rejected write, flush, and fsync operations to stderr with
+the operation, mounted path, caller PID, errno, and reason. It does not dump
+the input payload. Invalid input is rejected with EINVAL; stale filename
+versions use ESTALE. Rejected staging does not publish earlier valid chunks
+or implicit padding. Applications using file descriptors should check
+write, fsync, and close; they can correct rejected staging by truncating and
+writing valid input again.
+
+Version references now use `=TOKEN`; the former `!TOKEN` and `~TOKEN` syntaxes are rejected. Existing stored hashes and metadata are unchanged. Index selectors remain `[n]`; parentheses are not supported and would also require shell quoting.
+
+## Versioning and support
+
+Releases are tagged on `main` and the module path is
+`github.com/ayode-institute/sassaby`, so `go get` resolves the latest tag and
+[pkg.go.dev](https://pkg.go.dev/github.com/ayode-institute/sassaby) renders the
+exported package: `redact`, the implementation of value redaction this project
+shares with the rest of the fleet. Everything under `internal/` is private and may
+change in any release.
+
+This is an initial implementation: no long-term support series, deprecation window,
+or compatibility promise is offered yet. The guarantees stated in this README are
+the ones intended to hold; the explicit gaps listed under
+[Implementation limits and operational contract](#implementation-limits-and-operational-contract)
+are the ones knowingly not met. A file's `fileVersion` is a content hash, not a
+revision sequence, so it does not order releases of Sassaby itself.
+
+Report problems against the current `main`. [SECURITY.md](SECURITY.md) states what
+is supported and how to report a vulnerability privately; [CONTRIBUTING.md](CONTRIBUTING.md)
+describes the development checks.
+
+## License and contribution policy
+
+Sassaby is licensed under the [MIT License](LICENSE). Source headers carry the
+ĀYŌDÈ notice and `SPDX-License-Identifier: MIT`.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for contributions and
+[SECURITY.md](SECURITY.md) for private security reporting.
+
+[THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt) preserves dependency notices.
+The binary embeds the full project license and those notices; display them with
+`sassaby --license`. Include `LICENSE` and `THIRD-PARTY-NOTICES.txt` with release
+packages and preserve third-party notices when redistributing source.
+
+`make check` validates source headers as well as code and installer checks.
+The header check requires Python 3, which the installer already checks for.

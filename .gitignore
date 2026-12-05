@@ -1,0 +1,6 @@
+/bin/
+/coverage.out
+*.test
+
+# Local agent/review artifacts; never published.
+.artifacts/
