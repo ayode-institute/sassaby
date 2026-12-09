@@ -72,6 +72,10 @@ ignored, because a redactor that mangles innocent text gets switched off. The
 `redact` package is public and generic, so a writer that seals a record can redact
 before sealing with the same implementation.
 
+## Configuration files
+
+Sassaby has no configuration file. The registry root is a launch parameter; the directory grammar and the row contracts are the whole configuration surface.
+
 ## Build and install
 
 Requirements: Linux, Go 1.26 or newer, `fusermount3`, and an accessible `/dev/fuse`. No C compiler or libfuse development headers are needed for the executable.
