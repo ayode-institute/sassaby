@@ -50,9 +50,9 @@ func linkTarget(name string) (backing string, table bool, err error) {
 
 // Symlink creates a link using a relative virtual target. No parent is created.
 func (s *Store) Symlink(name, target string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.fault != nil {
+	s.ns.Lock()
+	defer s.ns.Unlock()
+	if s.poisoned() != nil {
 		return syscall.EIO
 	}
 	p, e := linkPath(name)
@@ -92,8 +92,6 @@ func (s *Store) Symlink(name, target string) error {
 // LinkInfo reports link metadata without following the final link. Non-links
 // return EINVAL so callers can fall back to ordinary synthetic-file lookup.
 func (s *Store) LinkInfo(name string) (Attr, string, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	p, e := linkPath(name)
 	if e != nil {
 		return Attr{}, "", e

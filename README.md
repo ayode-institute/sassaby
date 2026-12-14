@@ -130,7 +130,7 @@ Live tests require `/dev/fuse`, `fusermount3`, Bash, and standard Linux utilitie
 - `cmd/sassaby`: foreground mount command and argument validation.
 - `internal/jsonvalue`: strict JSON streams, duplicate-key and Unicode checks, exact-decimal canonical encoding.
 - `internal/reference`: filenames, selectors, and version syntax.
-- `internal/store`: serialized storage operations, staged handles, metadata/hash management, snapshots, atomic replacement, links, and namespace mutations.
+- `internal/store`: per-table serialized mutations, staged handles, metadata/version management, snapshots, atomic replacement, links, and namespace operations.
 - `internal/mount`: go-fuse nodes, handles, and Linux integration tests.
 
 Directory inode identities derive from the backing device, inode and birth time,
@@ -394,7 +394,7 @@ Because the count is recorded rather than counted, `._count`, `._first` and
 selector reads of that same table return `EIO`.
 
 `@pets[_count]` accepts exactly one JSON value after stripping optional trailing
-metadata. It resolves the end index at commit under the store's mutation lock,
+metadata. It resolves the end index at commit under the table's mutation lock,
 so concurrent writers append separate records without overwriting each other.
 A missing file starts with zero records; successful writes create the file. Parent directories must already exist
 (use `mkdir -p`). No padding is needed. Empty input, multiple values,
@@ -434,7 +434,7 @@ to `0`. All four forms return `ENOENT` for empty or missing tables.
 
 Each new open resolves against the current table; existing readers retain
 their data and metadata snapshot. Bracket-selector writes and deletion behave
-like ordinary selectors, but resolve the position under the mutation lock at
+like ordinary selectors, but resolve the position under the table's mutation lock at
 commit time. They require an existing, nonempty table; use `[_count]` to append.
 If the table becomes empty before a staged write commits, the commit returns
 `ENOENT`. An unconditional write may target a different record after an append
@@ -648,7 +648,7 @@ The initial implementation has the following explicit boundaries:
 - **External backing edits:** edit only while unmounted, remove the metadata attribute, and remount. Internal symlink resolution is constrained with root-relative filesystem operations, but concurrent external writers are outside the snapshot/locking contract. Recorded versions are trusted by design.
 - **Open writers and renames:** this implementation conservatively returns `ESTALE` after a target is renamed, deleted, or replaced by a namespace rename. Reads already opened keep their snapshot. This resolves the deferred writer-rename behavior conservatively rather than silently recreating the old path.
 - **Metadata/permission APIs:** ownership, mode, ACLs, and xattrs are preserved on replacements. `chmod` and timestamps are supported for base files; arbitrary ownership changes and mounted xattr editing are not exposed. Multiuser mounts are not enabled. Synthetic file ACL authorization is not advertised as a multiuser interface.
-- **Performance:** a table's version, committed length and record count come from its metadata attribute, so `stat`, directory lookups, `._count`, `._first`, `._last` and version preconditions cost one open and one `getxattr` rather than a parse or a full read. Appends still rewrite the table: a commit reads the current data, appends the canonical record, and publishes a replacement. Selector reads parse the table. Operations are serialized within the store for correctness; per-file parallel commit optimization is deferred.
+- **Performance:** a table's version, committed length and record count come from its metadata attribute, so `stat`, directory lookups, `._count`, `._first`, `._last` and version preconditions cost one open and one `getxattr` rather than a parse or a full read. Appends still rewrite the table: a commit reads the current data, appends the canonical record, and publishes a replacement. Selector reads parse the table. A mutation serializes only against mutations of the same table and against namespace operations; reads take no store lock, because a read is one open of one inode.
 
 String encoding follows Go's JSON encoder with HTML escaping disabled (required JSON escapes and deterministic escapes for U+2028/U+2029 remain). Scientific notation uses lowercase `e`, no plus sign, no leading exponent zeros, one nonzero digit before the decimal point, and no trailing fractional zeros. Zero is `0`. The hash input is the canonical data lines including each terminating LF; zero records hash the empty byte sequence.
 
