@@ -7,6 +7,7 @@
 package store
 
 import (
+	"github.com/ayode-institute/sassaby/internal/tablemeta"
 	"golang.org/x/sys/unix"
 	"os"
 	"strings"
@@ -40,7 +41,9 @@ func preserve(old, next *os.File, info os.FileInfo) error {
 		return e
 	}
 	for _, name := range strings.Split(string(names[:n]), "\x00") {
-		if name == "" {
+		// The version belongs to the replacement, not to the file it replaces,
+		// so it is never copied; persist sets it after this copy.
+		if name == "" || name == tablemeta.Attr {
 			continue
 		}
 		n, e := unix.Fgetxattr(int(old.Fd()), name, nil)

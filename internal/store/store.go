@@ -8,19 +8,18 @@
 package store
 
 import (
-	"bytes"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"github.com/ayode-institute/sassaby/internal/jsonvalue"
 	"github.com/ayode-institute/sassaby/internal/reference"
+	"github.com/ayode-institute/sassaby/internal/tablemeta"
 	"github.com/ayode-institute/sassaby/redact"
 	"golang.org/x/sys/unix"
 	"io"
 	"os"
 	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -43,6 +42,17 @@ type Options struct {
 // caller declared secret. The store never rewrites content: refusing keeps a
 // writer's own digest over what it wrote valid.
 var ErrDeclaredSecret = errors.New("write contains a declared secret")
+
+// ErrUnmigrated reports a table whose metadata attribute is absent or
+// disagrees with its size. Either the backing tree has not been converted by
+// sassaby-migrate, or the file changed outside the store. The store has no
+// fallback format and never writes one.
+var ErrUnmigrated = errors.New("table metadata is missing or inconsistent; run sassaby-migrate on the backing tree")
+
+// ErrNoAttributeSupport reports a backing filesystem that refuses the metadata
+// attribute. There is no fallback: a store that cannot record a table's version
+// refuses to serve the tree.
+var ErrNoAttributeSupport = errors.New("backing filesystem does not support user extended attributes")
 
 // DeclaredSecretError names the file and the secret's label, never the value.
 type DeclaredSecretError struct {
@@ -105,8 +115,37 @@ func New(source string, opts Options) (*Store, error) {
 		root.Close()
 		return nil, e
 	}
+	if e = probeAttributes(root); e != nil {
+		lock.Close()
+		root.Close()
+		return nil, e
+	}
 	return &Store{root: root, rootPath: abs, lock: lock, opts: opts, epochs: map[string]uint64{}}, nil
 }
+
+// probeAttributes refuses a backing filesystem that cannot record a table's
+// version. The probe file is created under the root and removed immediately;
+// hidden entries are already invisible to listings.
+func probeAttributes(root *os.Root) error {
+	name := fmt.Sprintf(".sassaby-probe-%d-%d", os.Getpid(), tempCounter())
+	f, e := root.OpenFile(name, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0600)
+	if e != nil {
+		return e
+	}
+	defer func() {
+		_ = f.Close()
+		_ = root.Remove(name)
+	}()
+	probe := tablemeta.Meta{Version: tablemeta.Version(nil)}
+	if e = tablemeta.Set(f, probe); e != nil {
+		return fmt.Errorf("%w: %v", ErrNoAttributeSupport, e)
+	}
+	if _, e = tablemeta.Get(f); e != nil {
+		return fmt.Errorf("%w: %v", ErrNoAttributeSupport, e)
+	}
+	return nil
+}
+
 func (s *Store) Close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -197,121 +236,186 @@ func attr(info os.FileInfo) Attr {
 	st := info.Sys().(*syscall.Stat_t)
 	return Attr{Size: uint64(info.Size()), Mode: st.Mode, UID: st.Uid, GID: st.Gid, Nlink: uint32(st.Nlink), Atime: st.Atim.Sec, Mtime: st.Mtim.Sec, Ctime: st.Ctim.Sec}
 }
-func (s *Store) readBytes(p string) ([]byte, error) {
+
+// metadata is the system record appended to every read. The version it carries
+// is the table's recorded one; the store never writes this record to a backing
+// file, and never reads one from it.
+func metadata(v string) []byte {
+	return []byte("{\"_metadata\":{\"fileVersion\":\"" + v + "\"}}\n")
+}
+
+// metaFor derives the metadata that describes a table's canonical bytes.
+func metaFor(data []byte) tablemeta.Meta {
+	return tablemeta.Meta{Version: tablemeta.Version(data), Length: int64(len(data)), Count: tablemeta.Count(data)}
+}
+
+// tableState opens a table and returns its recorded metadata without reading the
+// content, so a version check or a stat costs one open and one getxattr.
+func (s *Store) tableState(p string) (int64, tablemeta.Meta, error) {
 	f, e := s.root.OpenFile(p, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
 	if e != nil {
-		return nil, e
+		return 0, tablemeta.Meta{}, e
 	}
 	defer f.Close()
 	info, e := f.Stat()
 	if e != nil {
-		return nil, e
+		return 0, tablemeta.Meta{}, e
 	}
 	if !info.Mode().IsRegular() {
-		return nil, syscall.EINVAL
+		return 0, tablemeta.Meta{}, syscall.EINVAL
 	}
 	if info.Size() > s.opts.MaxBytes {
-		return nil, syscall.EFBIG
+		return 0, tablemeta.Meta{}, syscall.EFBIG
+	}
+	meta, e := tablemeta.Get(f)
+	if errors.Is(e, tablemeta.ErrAbsent) {
+		return 0, tablemeta.Meta{}, ErrUnmigrated
+	}
+	if e != nil {
+		return 0, tablemeta.Meta{}, e
+	}
+	if meta.Length != info.Size() {
+		return 0, tablemeta.Meta{}, fmt.Errorf("%w: recorded length %d does not match size %d", ErrUnmigrated, meta.Length, info.Size())
+	}
+	return info.Size(), meta, nil
+}
+
+// readTable returns a table's canonical data and its recorded metadata. The
+// version is trusted as recorded; only the length is checked, so opening a table
+// stays O(1) in the number of records.
+func (s *Store) readTable(p string) ([]byte, tablemeta.Meta, error) {
+	f, e := s.root.OpenFile(p, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+	if e != nil {
+		return nil, tablemeta.Meta{}, e
+	}
+	defer f.Close()
+	info, e := f.Stat()
+	if e != nil {
+		return nil, tablemeta.Meta{}, e
+	}
+	if !info.Mode().IsRegular() {
+		return nil, tablemeta.Meta{}, syscall.EINVAL
+	}
+	if info.Size() > s.opts.MaxBytes {
+		return nil, tablemeta.Meta{}, syscall.EFBIG
+	}
+	meta, e := tablemeta.Get(f)
+	if errors.Is(e, tablemeta.ErrAbsent) {
+		return nil, tablemeta.Meta{}, ErrUnmigrated
+	}
+	if e != nil {
+		return nil, tablemeta.Meta{}, e
+	}
+	if meta.Length != info.Size() {
+		return nil, tablemeta.Meta{}, fmt.Errorf("%w: recorded length %d does not match size %d", ErrUnmigrated, meta.Length, info.Size())
 	}
 	b, e := io.ReadAll(io.LimitReader(f, s.opts.MaxBytes+1))
+	if e != nil {
+		return nil, tablemeta.Meta{}, e
+	}
 	if int64(len(b)) > s.opts.MaxBytes {
-		return nil, syscall.EFBIG
+		return nil, tablemeta.Meta{}, syscall.EFBIG
 	}
-	return b, e
+	if int64(len(b)) != meta.Length {
+		return nil, tablemeta.Meta{}, fmt.Errorf("%w: read %d bytes of %d", ErrUnmigrated, len(b), meta.Length)
+	}
+	return b, meta, nil
 }
-func trailer(b []byte) ([]byte, string) {
-	trim := bytes.TrimSuffix(b, []byte{'\n'})
-	i := bytes.LastIndexByte(trim, '\n')
-	line := trim[i+1:]
-	v := jsonvalue.Version(line)
-	if v == "" {
-		return nil, ""
-	}
-	return trim[:i+1], v
-}
-func versioned(values []any) ([]byte, string) {
-	data := jsonvalue.Lines(values)
-	sum := sha256.Sum256(data)
-	v := hex.EncodeToString(sum[:])
-	return append(data, metadata(v)...), v
-}
-func metadata(v string) []byte { return []byte("{\"_metadata\":{\"fileVersion\":\"" + v + "\"}}\n") }
-func (s *Store) load(p string) ([]byte, string, error) {
-	b, e := s.readBytes(p)
-	if e != nil {
-		return nil, "", e
-	}
-	_, v := trailer(b)
-	if v != "" {
-		return b, v, nil
-	}
-	values, e := jsonvalue.Parse(b)
-	if e != nil {
-		return nil, "", syscall.EIO
-	}
-	b, v = versioned(values)
-	if e = s.persist(p, b, 0666, 0777); e != nil {
-		return nil, "", e
-	}
-	return b, v, nil
-}
-func (s *Store) check(p, expected string) ([]byte, string, error) {
-	b, v, e := s.load(p)
+
+// check returns the current metadata, comparing a precondition when one is
+// given. It never reads the table's content.
+func (s *Store) check(p, expected string) (tablemeta.Meta, error) {
+	_, meta, e := s.tableState(p)
 	if errors.Is(e, os.ErrNotExist) && expected != "" {
-		return nil, "", syscall.ESTALE
+		return tablemeta.Meta{}, syscall.ESTALE
 	}
 	if e != nil {
-		return nil, "", e
+		return tablemeta.Meta{}, e
 	}
-	if expected != "" && expected != v {
-		return nil, "", syscall.ESTALE
+	if expected != "" && expected != meta.Version {
+		return tablemeta.Meta{}, syscall.ESTALE
 	}
-	return b, v, nil
+	return meta, nil
 }
 func (s *Store) Read(name string) ([]byte, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.read(name)
+	b, _, e := s.read(name)
+	return b, e
 }
-func (s *Store) read(name string) ([]byte, error) {
+
+// read returns the readable form of a reference and the table's metadata. Whole
+// tables end with the system metadata record that carries the recorded version.
+func (s *Store) read(name string) ([]byte, tablemeta.Meta, error) {
 	p, r, e := split(name)
 	if e != nil {
-		return nil, e
+		return nil, tablemeta.Meta{}, e
 	}
 	p, e = s.resolve(p, true)
 	if e != nil {
-		return nil, e
-	}
-	b, v, e := s.check(p, r.Version)
-	if e != nil {
-		return nil, e
+		return nil, tablemeta.Meta{}, e
 	}
 	if r.Append {
-		return nil, syscall.ENOENT
+		// A write-only helper has no readable record; its version still checks.
+		if _, e = s.check(p, r.Version); e != nil {
+			return nil, tablemeta.Meta{}, e
+		}
+		return nil, tablemeta.Meta{}, syscall.ENOENT
+	}
+	if r.Count || r.Position {
+		// Table-wide helpers are answered from the recorded metadata, so reading
+		// the count never depends on the table's size.
+		_, meta, e := s.tableState(p)
+		if e != nil {
+			if r.Version != "" && errors.Is(e, os.ErrNotExist) {
+				return nil, tablemeta.Meta{}, syscall.ESTALE
+			}
+			return nil, tablemeta.Meta{}, e
+		}
+		if r.Version != "" && r.Version != meta.Version {
+			return nil, tablemeta.Meta{}, syscall.ESTALE
+		}
+		if r.Count {
+			return append([]byte(strconv.FormatInt(meta.Count, 10)+"\n"), metadata(meta.Version)...), meta, nil
+		}
+		// The dot helpers report a position, not a record.
+		if meta.Count == 0 {
+			return nil, tablemeta.Meta{}, syscall.ENOENT
+		}
+		i := int64(0)
+		if r.Boundary == "_last" {
+			i = meta.Count - 1
+		}
+		return append([]byte(strconv.FormatInt(i, 10)+"\n"), metadata(meta.Version)...), meta, nil
+	}
+	data, meta, e := s.readTable(p)
+	if e != nil {
+		if r.Version != "" && errors.Is(e, os.ErrNotExist) {
+			// A version precondition on a missing table is a conflict, not absence.
+			return nil, tablemeta.Meta{}, syscall.ESTALE
+		}
+		return nil, tablemeta.Meta{}, e
+	}
+	if r.Version != "" && r.Version != meta.Version {
+		return nil, tablemeta.Meta{}, syscall.ESTALE
 	}
 	if !r.Selected() {
-		return b, nil
+		return append(data, metadata(meta.Version)...), meta, nil
 	}
-	values, e := jsonvalue.Parse(b)
+	values, e := jsonvalue.Parse(data)
 	if e != nil {
-		return nil, syscall.EIO
-	}
-	if r.Count {
-		return append([]byte(fmt.Sprintf("%d\n", len(values))), metadata(v)...), nil
+		return nil, tablemeta.Meta{}, syscall.EIO
 	}
 	steps, e := r.ResolveSteps(len(values))
 	if e != nil {
-		return nil, e
-	}
-	if r.Position {
-		return append([]byte(fmt.Sprintf("%d\n", steps[0].Index)), metadata(v)...), nil
+		return nil, tablemeta.Meta{}, e
 	}
 	x, e := selectValue(values, steps)
 	if e != nil {
-		return nil, e
+		return nil, tablemeta.Meta{}, e
 	}
 	out := append(jsonvalue.Canonical(x), '\n')
-	return append(out, metadata(v)...), nil
+	return append(out, metadata(meta.Version)...), meta, nil
 }
 func (s *Store) Stat(name string) (Attr, error) {
 	s.mu.Lock()
@@ -341,9 +445,27 @@ func (s *Store) Stat(name string) (Attr, error) {
 	a := attr(info)
 	a.Mode = (a.Mode & 07777) | syscall.S_IFREG
 	a.Nlink = 1
-	b, e := s.read(name)
+	if !r.Selected() {
+		// A table reads as its data followed by the system metadata record, so
+		// the size the mount presents includes that record. The backing file
+		// holds the data only; the record is synthesized from the attribute.
+		_, meta, e := s.tableState(p)
+		if e != nil {
+			if errors.Is(e, ErrUnmigrated) && r.Version == "" {
+				// An unconverted table still lists; reading it reports why.
+				return a, nil
+			}
+			return Attr{}, e
+		}
+		if r.Version != "" && r.Version != meta.Version {
+			return Attr{}, syscall.ESTALE
+		}
+		a.Size = uint64(meta.Length) + uint64(len(metadata(meta.Version)))
+		return a, nil
+	}
+	b, _, e := s.read(name)
 	if e != nil {
-		if errors.Is(e, syscall.EIO) && !r.Selected() && r.Version == "" {
+		if errors.Is(e, syscall.EIO) && r.Version == "" {
 			return a, nil
 		}
 		return Attr{}, e
@@ -424,15 +546,17 @@ func writable(info os.FileInfo) error {
 	return nil
 }
 
-// persist publishes a fully synced replacement. A post-publication sync error poisons mutations.
-func (s *Store) persist(p string, b []byte, mode, dirMode os.FileMode) error {
+// persist publishes a fully synced replacement. The metadata attribute is set on
+// the temporary inode before the rename, so one rename publishes content and
+// version together. A post-publication sync error poisons mutations.
+func (s *Store) persist(p string, data []byte, meta tablemeta.Meta, mode, dirMode os.FileMode) error {
 	if s.fault != nil {
 		return syscall.EIO
 	}
-	if int64(len(b)) > s.opts.MaxBytes {
+	if int64(len(data)) > s.opts.MaxBytes {
 		return syscall.EFBIG
 	}
-	if label, found := s.opts.Redactions.Find(b); found {
+	if label, found := s.opts.Redactions.Find(data); found {
 		return &DeclaredSecretError{Path: p, Label: label}
 	}
 	info, e := s.root.Stat(p)
@@ -465,7 +589,7 @@ func (s *Store) persist(p string, b []byte, mode, dirMode os.FileMode) error {
 		return e
 	}
 	defer func() { _ = f.Close(); _ = parent.Remove(temp) }()
-	if _, e = f.Write(b); e != nil {
+	if _, e = f.Write(data); e != nil {
 		return e
 	}
 	if info != nil {
@@ -481,6 +605,9 @@ func (s *Store) persist(p string, b []byte, mode, dirMode os.FileMode) error {
 		if e = f.Chmod(mode); e != nil {
 			return e
 		}
+	}
+	if e = tablemeta.Set(f, meta); e != nil {
+		return e
 	}
 	if e = f.Sync(); e != nil {
 		return e

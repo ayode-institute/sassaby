@@ -48,7 +48,7 @@ func (s *Store) Delete(name string) error {
 		return syscall.EROFS
 	}
 	if r.Append {
-		_, e := s.read(name)
+		_, _, e := s.read(name)
 		return e
 	}
 	entry, e := s.resolve(p, false)
@@ -73,7 +73,10 @@ func (s *Store) Delete(name string) error {
 		return e
 	}
 	if r.Selected() {
-		b, _, e := s.check(target, r.Version)
+		if _, e := s.check(target, r.Version); e != nil {
+			return e
+		}
+		b, _, e := s.readTable(target)
 		if e != nil {
 			return e
 		}
@@ -89,11 +92,11 @@ func (s *Store) Delete(name string) error {
 		if e != nil {
 			return e
 		}
-		b, _ = versioned(v.([]any))
-		return s.persist(target, b, 0666, 0777)
+		b = jsonvalue.Lines(v.([]any))
+		return s.persist(target, b, metaFor(b), 0666, 0777)
 	}
 	if r.Version != "" {
-		if _, _, e = s.check(target, r.Version); e != nil {
+		if _, e = s.check(target, r.Version); e != nil {
 			return e
 		}
 	}
@@ -189,7 +192,7 @@ func (s *Store) Rename(from, to string, dirMode os.FileMode) error {
 				if e != nil {
 					return e
 				}
-				if _, _, e = s.check(target, check.v); e != nil {
+				if _, e = s.check(target, check.v); e != nil {
 					return e
 				}
 			}
@@ -266,7 +269,7 @@ func (s *Store) Times(name string, atime, mtime *time.Time) error {
 			if e != nil {
 				return e
 			}
-			if _, _, e = s.check(target, r.Version); e != nil {
+			if _, e = s.check(target, r.Version); e != nil {
 				return e
 			}
 		}
@@ -322,7 +325,7 @@ func (s *Store) Chmod(name string, mode uint32) error {
 			if e != nil {
 				return e
 			}
-			if _, _, e = s.check(target, r.Version); e != nil {
+			if _, e = s.check(target, r.Version); e != nil {
 				return e
 			}
 		}
