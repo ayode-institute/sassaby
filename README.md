@@ -27,6 +27,7 @@ Sassaby is a Linux filesystem implemented in Go with FUSE that exposes JSON Line
 - [Directory listings](#directory-listings)
 - [JSON values and canonicalization](#json-values-and-canonicalization)
 - [Metadata and versions](#metadata-and-versions)
+- [Migrating a backing tree](#migrating-a-backing-tree)
 - [Reads](#reads)
 - [Record count and atomic append helpers](#record-count-and-atomic-append-helpers)
 - [First and last positions and records](#first-and-last-positions-and-records)
@@ -78,7 +79,7 @@ Sassaby has no configuration file. The registry root is a launch parameter; the 
 
 ## Build and install
 
-Requirements: Linux, Go 1.26 or newer, `fusermount3`, and an accessible `/dev/fuse`. No C compiler or libfuse development headers are needed for the executable.
+Requirements: Linux, Go 1.26 or newer, `fusermount3`, an accessible `/dev/fuse`, and a backing filesystem that accepts user extended attributes. No C compiler or libfuse development headers are needed for the executable.
 
 ```bash
 ./install.sh --check        # report prerequisites; no changes
@@ -108,7 +109,7 @@ Options:
 |---|---|---|
 | `--source PATH` | Required | Backing root |
 | `--max-padding N` | `1048576` | Aggregate implicit filler entries per commit; zero disables gaps |
-| `--max-bytes N` | `67108864` | Maximum input or backing-file bytes, including persisted metadata |
+| `--max-bytes N` | `67108864` | Maximum input or backing-file data bytes |
 | `--debug` | Off | FUSE protocol tracing |
 
 The current engine stages writes and read snapshots in memory. The byte limit bounds individual handles/files, not total daemon memory. JSON nesting is limited to 1,024 containers for resource safety.
@@ -264,17 +265,71 @@ The token is an opaque content hash; the public interface has no algorithm prefi
 
 Identical canonical data produces the same version. If contents change and later return to the identical canonical state, the original token returns too. This is a content version, not a monotonically increasing revision identifier.
 
-The metadata trailer is persisted in backing storage along with the canonical data. It is never counted as a data record or selected by an index. A zero-record file has no data lines but does have a metadata trailer in its persisted and readable representation.
+The version is recorded in the backing file's `user.sassaby.table` extended
+attribute, together with the table's committed byte length and record count:
 
-### Existing backing files
+```
+user.sassaby.table = v1:<sha256>:<data length>:<record count>
+```
 
-On encountering a file without a usable final `_metadata.fileVersion`, Sassaby validates and canonicalizes its data, computes a version, and atomically persists the canonical data plus corrected metadata. A final metadata record missing a usable version is repaired, not treated as user data.
+The record is synthesized on every read; it is never written into a backing file,
+which holds canonical data only. A zero-record table has no data lines and still
+reads as a single metadata record. The attribute is written to the temporary
+inode before the rename that publishes it, so one rename publishes content and
+version together, and a rename of a table moves its version with it.
 
-If a usable final `_metadata.fileVersion` exists, Sassaby trusts it. Whole-file reads can return the backing file as-is, avoiding repeated parsing and hashing merely to check canonicality. Selector reads still need to locate and parse their selected data.
+Because the attribute describes the committed content, a whole-file read does not
+reparse or rehash the table to confirm it. The recorded length must equal the
+file size, so an out-of-band append or truncation is detected without reading the
+content; the recorded count answers `._count`, `._first` and `._last` without
+reading it either.
 
-**External editors must remove the metadata trailer whenever they alter backing data.** Retaining it leaves Sassaby trusting a potentially stale version. This is an explicit trust contract, not automatic detection of arbitrary external changes. External in-place edits also bypass snapshot and locking guarantees.
+### Backing files and extended attributes
 
-Malformed backing data encountered during validation or selection returns `EIO`; partial updates are rejected. A valid whole-file replacement can repair it. Users can inspect source bytes by reading backing storage directly. Trusting a marked file means Sassaby does not proactively discover every malformed external edit on a whole-file read.
+Sassaby has no fallback format. A backing file without a usable
+`user.sassaby.table` attribute, or whose recorded length disagrees with its size,
+returns `EIO` on read and is never adopted, repaired, or silently overwritten.
+Convert an existing tree with [`sassaby-migrate`](#migrating-a-backing-tree)
+before serving it.
+
+The backing filesystem must accept that attribute. Sassaby probes the source
+root at startup and refuses to mount a filesystem that cannot record it. A file
+that loses its attribute — through a restore that omitted extended attributes,
+for example — is refused rather than guessed at.
+
+**External editors must remove the attribute whenever they alter backing data.**
+Retaining it leaves Sassaby trusting a stale version. This is an explicit trust
+contract, not automatic detection of arbitrary external changes. External
+in-place edits also bypass snapshot and locking guarantees.
+
+Malformed backing data encountered during validation or selection returns `EIO`;
+partial updates are rejected. A malformed table whose attribute still matches its
+size can be repaired by a valid whole-file replacement. Users can inspect source
+bytes by reading backing storage directly.
+
+## Migrating a backing tree
+
+The pre-attribute format kept the version in a trailing `_metadata` record. That
+record is no longer read or written, so an existing tree must be converted once:
+
+```bash
+sassaby-migrate ~/sassaby-store              # report only
+sassaby-migrate --apply ~/sassaby-store      # convert
+```
+
+The run takes the store's exclusive lock, so stop any Sassaby instance serving
+the tree first. For every table it removes the trailing metadata record and
+records the version, data length and record count in the attribute. Each table's
+version is preserved, so a token obtained before the conversion remains valid
+afterwards.
+
+The conversion is per-file atomic: the new content is written beside the
+original, the attribute is set on that inode, the file is synced, and one rename
+publishes it. The run is idempotent and reports what it did. It refuses a file it
+cannot convert — a metadata record whose token does not describe its data,
+non-canonical content without one, a hard-linked table, a file beyond
+`--max-bytes`, or a filesystem that cannot record the attribute — and exits
+nonzero without touching it.
 
 ## Reads
 
@@ -301,7 +356,12 @@ Selected arrays and objects are serialized on one line. Clients can pretty-print
 
 Missing records, missing keys, out-of-range array indices, and invalid traversal through an existing scalar or wrong container shape return `ENOENT`. For example, with `{"delta":42}`, `.delta` returns `42`, while `.delta.name` is not found.
 
-Reported sizes from `stat` and directory listings include the metadata trailer and match the readable output, including for selectors.
+Reported sizes from `stat` and directory listings match the readable output,
+including the synthesized metadata record, for whole tables and for selectors.
+A backing file holds the data only, so a whole table's backing file is one
+metadata record shorter than the size reported through the mount. Readers that
+trust `stat` — `cat`, `cp`, `tail` — therefore receive the record and can obtain
+the version the usual way.
 
 Each open reader retains a consistent snapshot: data and metadata describe the same version. An open backing-file descriptor can supply this snapshot when all Sassaby mutations use replacement rather than in-place changes. Existing readers finish even after replacement or deletion; new opens after deletion return `ENOENT`.
 
@@ -315,7 +375,9 @@ printf '%s\n' '{"name":"julia"}' | sassaby write ~/sassaby/alpha/bravo/'@pets[_c
 ```
 
 `@pets._count` returns the number of data records as a JSON integer, then
-metadata for the same snapshot. The metadata trailer itself is not counted:
+metadata for the same snapshot. The metadata trailer itself is not counted. The
+count is maintained in the backing file's metadata attribute, so reading it does
+not read the table:
 
 ```jsonl
 4
@@ -461,9 +523,14 @@ Writes may arrive in multiple chunks. Stage them privately until close or explic
 - A successful `fsync` marks the staged state committed. Close without additional writes does not commit again.
 - Close-time errors must be surfaced using appropriate FUSE flush handling; FUSE release errors cannot serve as the commit error channel.
 - Callers must check close/flush/fsync errors. Duplicated descriptors require careful lifecycle handling.
-- Successful commits are durable by default: sync prepared data and metadata, publish the replacement, and sync affected directories before reporting success.
+- Successful commits are durable by default: write the replacement's data and its metadata attribute, sync the temporary file, publish it with one rename, and sync affected directories before reporting success.
 
-Atomic replacement keeps the metadata and data together and preserves open readers' snapshots. Existing ownership, permission bits, ACLs, and extended attributes are preserved; inability to preserve them aborts the update. New files and explicitly created directories honor the caller's umask.
+Atomic replacement keeps the metadata and data together: the version attribute
+travels on the inode that the rename publishes. Existing ownership, permission
+bits, ACLs, and extended attributes are preserved, except for the version
+attribute, which always describes the replacement; inability to preserve the
+others aborts the update. New files and explicitly created directories honor the
+caller's umask.
 
 These are intended guarantees. In particular, failures occurring after publication need an explicit commit/recovery design; a sequence of renames alone is not a general multi-file transaction.
 
@@ -542,7 +609,7 @@ Backing-storage links follow these rules:
 - A precondition on alias deletion checks the target version, then removes only the link.
 - Renaming an alias moves the link itself, not the target.
 - Relative link text is preserved during rename, even if resolution changes or the link becomes dangling. Access still enforces the backing-root boundary.
-- Reads of backing files with multiple hard links are supported, but mutations are rejected. This includes automatic canonicalization or metadata repair.
+- Reads of backing files with multiple hard links are supported, but mutations are rejected. This includes a whole-file replacement.
 
 Deleting directory links, dangling links, or loop links removes the link itself. Use `rm` or `unlink` for links; `rmdir` is for actual directories. Link resolution remains confined to the backing root.
 
@@ -572,10 +639,10 @@ The initial implementation has the following explicit boundaries:
 - **Close versus duplicated descriptors:** FUSE sends flush requests for individual descriptor closes, without identifying the final close of a shared open description. The adapter uses `/proc/<pid>/fd` to avoid publishing Bash's preliminary empty redirection flush. Nonempty flushes are commit boundaries. Arbitrary duplicated/forked-handle transaction boundaries are not guaranteed; use a single descriptor and explicit `fsync` for reliable commit/error handling. Unreadable procfs or several independent opens of the same path in one process can make empty-flush detection ambiguous. Release discards staging; it never silently commits unreportable errors.
 - **Shell exit status:** sequential writes reject definitively invalid JSON during `write()`, so inputs such as bare `julia` produce an immediate shell error. Incomplete JSON, version conflicts, and other commit-time failures can still escape shell builtin exit-status reporting. Use `sassaby write` for checked writes. Rejected write/flush/fsync operations are logged to the daemon’s stderr even without `--debug`; repeated identical errors on a handle are suppressed.
 - **Crash recovery:** replacement files are synced before rename; affected directories are synced before success. Pre-publication failures clean up temporary files. A crash can leave hidden temporary files; there is no startup journal/recovery sweep yet. If a directory sync fails after publication, the new state may already be visible: the operation returns an error and further mutations are blocked until remount. It cannot truthfully promise rollback after that publication point.
-- **External backing edits:** edit only while unmounted, remove old metadata, and remount. Internal symlink resolution is constrained with root-relative filesystem operations, but concurrent external writers are outside the snapshot/locking contract. Marked files are trusted by design.
+- **External backing edits:** edit only while unmounted, remove the metadata attribute, and remount. Internal symlink resolution is constrained with root-relative filesystem operations, but concurrent external writers are outside the snapshot/locking contract. Recorded versions are trusted by design.
 - **Open writers and renames:** this implementation conservatively returns `ESTALE` after a target is renamed, deleted, or replaced by a namespace rename. Reads already opened keep their snapshot. This resolves the deferred writer-rename behavior conservatively rather than silently recreating the old path.
 - **Metadata/permission APIs:** ownership, mode, ACLs, and xattrs are preserved on replacements. `chmod` and timestamps are supported for base files; arbitrary ownership changes and mounted xattr editing are not exposed. Multiuser mounts are not enabled. Synthetic file ACL authorization is not advertised as a multiuser interface.
-- **Performance:** committed file versions are trusted without reparsing or rehashing whole-file reads, but this first implementation still reads file bytes into memory. Selector reads currently parse the file, rather than maintaining an index. Operations are serialized within the store for correctness; per-file parallel commit optimization is deferred.
+- **Performance:** a table's version, committed length and record count come from its metadata attribute, so `stat`, directory lookups, `._count`, `._first`, `._last` and version preconditions cost one open and one `getxattr` rather than a parse or a full read. Appends still rewrite the table: a commit reads the current data, appends the canonical record, and publishes a replacement. Selector reads parse the table. Operations are serialized within the store for correctness; per-file parallel commit optimization is deferred.
 
 String encoding follows Go's JSON encoder with HTML escaping disabled (required JSON escapes and deterministic escapes for U+2028/U+2029 remain). Scientific notation uses lowercase `e`, no plus sign, no leading exponent zeros, one nonzero digit before the decimal point, and no trailing fractional zeros. Zero is `0`. The hash input is the canonical data lines including each terminating LF; zero records hash the empty byte sequence.
 

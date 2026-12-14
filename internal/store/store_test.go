@@ -10,14 +10,45 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"github.com/ayode-institute/sassaby/internal/jsonvalue"
+	"github.com/ayode-institute/sassaby/internal/tablemeta"
 	"golang.org/x/sys/unix"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
 	"time"
 )
+
+// trailer splits the system metadata record that every read appends. The store
+// never writes such a record; it is synthesized from the table's attribute.
+func trailer(b []byte) ([]byte, string) {
+	trim := bytes.TrimSuffix(b, []byte{'\n'})
+	i := bytes.LastIndexByte(trim, '\n')
+	line := trim[i+1:]
+	v := jsonvalue.Version(line)
+	if v == "" {
+		return nil, ""
+	}
+	return trim[:i+1], v
+}
+
+// attribute reads a backing table's recorded metadata.
+func attribute(t *testing.T, root, name string) tablemeta.Meta {
+	t.Helper()
+	f, e := os.Open(filepath.Join(root, name))
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer f.Close()
+	m, e := tablemeta.Get(f)
+	if e != nil {
+		t.Fatal(e)
+	}
+	return m
+}
 
 func fixture(t *testing.T) (*Store, string) {
 	t.Helper()
@@ -148,27 +179,129 @@ func TestMetadataRoundTrip(t *testing.T) {
 		t.Fatal(e)
 	}
 }
-func TestBackingRepairAndTrust(t *testing.T) {
+
+// A table carries its version in an extended attribute. The store has no
+// fallback format: a tree that sassaby-migrate has not converted is refused
+// rather than adopted or repaired.
+func TestUnconvertedTableIsRefused(t *testing.T) {
 	s, root := fixture(t)
 	p := filepath.Join(root, "@pets.jsonl")
-	os.WriteFile(p, []byte("{\"b\":2, \"a\":1}\n{\"_metadata\":{}}\n"), 0600)
-	if got := data(t, s, "@pets"); got != "{\"a\":1,\"b\":2}\n" {
-		t.Fatal(got)
+	legacy := []byte("true\n{\"_metadata\":{\"fileVersion\":\"" + strings.Repeat("a", 64) + "\"}}\n")
+	if e := os.WriteFile(p, legacy, 0600); e != nil {
+		t.Fatal(e)
 	}
-	b, _ := os.ReadFile(p)
-	_, v := trailer(b)
-	bad := append([]byte("not json\n"), metadata(v)...)
-	os.WriteFile(p, bad, 0600)
-	got, e := s.Read("@pets")
-	if e != nil || !bytes.Equal(got, bad) {
-		t.Fatal(e, string(got))
+	if _, e := s.Read("@pets"); !errors.Is(e, ErrUnmigrated) {
+		t.Fatalf("read: %v", e)
 	}
-	_, e = s.Read("@pets[0]")
-	expect(t, e, syscall.EIO)
-	os.WriteFile(p, []byte("bad"), 0600)
-	_, e = s.Read("@pets")
-	expect(t, e, syscall.EIO)
-	write(t, s, "@pets", `null`)
+	// A listing still works, so the tree can be inspected before conversion.
+	if _, e := s.Stat("@pets"); e != nil {
+		t.Fatalf("stat: %v", e)
+	}
+	if _, e := s.Read("@pets[0]"); !errors.Is(e, ErrUnmigrated) {
+		t.Fatalf("selected read: %v", e)
+	}
+	if _, e := s.Open("@pets[_count]", os.O_WRONLY|os.O_CREATE, 0600, 0700); !errors.Is(e, ErrUnmigrated) {
+		t.Fatalf("append: %v", e)
+	}
+	if e := s.Write("@pets", []byte("null"), false); !errors.Is(e, ErrUnmigrated) {
+		t.Fatalf("replacement: %v", e)
+	}
+	got, e := os.ReadFile(p)
+	if e != nil || !bytes.Equal(got, legacy) {
+		t.Fatal("refused table was changed", e)
+	}
+}
+
+// The recorded metadata describes the file's bytes and is never written into
+// them.
+func TestRecordedMetadata(t *testing.T) {
+	s, root := fixture(t)
+	write(t, s, "@pets", "null\n{\"a\":1}")
+	backing, e := os.ReadFile(filepath.Join(root, "@pets.jsonl"))
+	if e != nil {
+		t.Fatal(e)
+	}
+	if bytes.Contains(backing, []byte("_metadata")) {
+		t.Fatalf("metadata record persisted: %q", backing)
+	}
+	m := attribute(t, root, "@pets.jsonl")
+	if m.Length != int64(len(backing)) || m.Count != 2 {
+		t.Fatalf("metadata %+v", m)
+	}
+	if m.Version != tablemeta.Version(backing) {
+		t.Fatal("recorded version does not describe the file")
+	}
+	if token(t, s, "@pets") != m.Version {
+		t.Fatal("read version differs from recorded version")
+	}
+}
+
+// _count and record appends are answered and maintained from the attribute.
+func TestAppendMaintainsRecordedCount(t *testing.T) {
+	s, root := fixture(t)
+	write(t, s, "@pets", "true")
+	for i := 0; i < 3; i++ {
+		write(t, s, "@pets[_count]", `{"n":`+fmt.Sprint(i)+`}`)
+	}
+	if got := data(t, s, "@pets._count"); got != "4\n" {
+		t.Fatalf("count %q", got)
+	}
+	if m := attribute(t, root, "@pets.jsonl"); m.Count != 4 {
+		t.Fatalf("recorded count %d", m.Count)
+	}
+	if e := s.Write("@pets", []byte("1\n2"), true); e != nil {
+		t.Fatal(e)
+	}
+	if m := attribute(t, root, "@pets.jsonl"); m.Count != 6 {
+		t.Fatalf("recorded count after append %d", m.Count)
+	}
+	write(t, s, "@pets[0].x", "1")
+	if m := attribute(t, root, "@pets.jsonl"); m.Count != 6 {
+		t.Fatalf("record write changed the count: %d", m.Count)
+	}
+	if e := s.Delete("@pets[1]"); e != nil {
+		t.Fatal(e)
+	}
+	if m := attribute(t, root, "@pets.jsonl"); m.Count != 5 {
+		t.Fatalf("recorded count after delete %d", m.Count)
+	}
+	if got := data(t, s, "@pets._count"); got != "5\n" {
+		t.Fatalf("count after delete %q", got)
+	}
+}
+
+// A table reads as its data followed by the system metadata record, and the
+// size the mount presents includes that record: readers that trust st_size —
+// cat, cp, tail — must receive the version, which is how a precondition is
+// obtained. The backing file itself holds the data only.
+func TestSizeIncludesSynthesizedRecord(t *testing.T) {
+	s, root := fixture(t)
+	write(t, s, "@pets", "true")
+	backing, e := os.Stat(filepath.Join(root, "@pets.jsonl"))
+	if e != nil {
+		t.Fatal(e)
+	}
+	a, e := s.Stat("@pets")
+	if e != nil {
+		t.Fatal(e)
+	}
+	trailer := len(metadata(tablemeta.Version([]byte("true\n"))))
+	if a.Size != uint64(backing.Size())+uint64(trailer) {
+		t.Fatalf("stat size %d, backing %d, trailer %d", a.Size, backing.Size(), trailer)
+	}
+	b, e := s.Read("@pets")
+	if e != nil {
+		t.Fatal(e)
+	}
+	if uint64(len(b)) != a.Size {
+		t.Fatalf("read %d bytes but stat reports %d", len(b), a.Size)
+	}
+	if _, e = s.Stat("@pets=" + strings.Repeat("a", 64)); !errors.Is(e, syscall.ESTALE) {
+		t.Fatalf("stale stat: %v", e)
+	}
+	if a, e = s.Stat("@pets=" + token(t, s, "@pets")); e != nil || a.Size != uint64(len(b)) {
+		t.Fatalf("conditional stat %d %v", a.Size, e)
+	}
 }
 func TestDelete(t *testing.T) {
 	s, _ := fixture(t)

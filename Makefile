@@ -1,6 +1,7 @@
 .PHONY: build test test-fuse check install
 build:
 	go build -trimpath -o bin/sassaby ./cmd/sassaby
+	go build -trimpath -o bin/sassaby-migrate ./cmd/sassaby-migrate
 test:
 	go test -race ./...
 test-fuse:

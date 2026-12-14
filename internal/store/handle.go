@@ -7,10 +7,12 @@
 package store
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"github.com/ayode-institute/sassaby/internal/jsonvalue"
 	"github.com/ayode-institute/sassaby/internal/reference"
+	"github.com/ayode-institute/sassaby/internal/tablemeta"
 	"os"
 	"sync"
 	"syscall"
@@ -25,9 +27,21 @@ type Handle struct {
 	mode, dirMode          os.FileMode
 	epoch                  uint64
 	existed, dirty, closed bool
-	buffer, snapshot       []byte
-	sequential             bool
-	writeErr               error
+	// buffer holds staged input. For a whole-file write it is the replacement
+	// content; for an append it is the delta to publish at commit.
+	buffer []byte
+	// snapshot holds what a reader sees. For a whole table it is the data only,
+	// because the metadata record is synthesized from version and readable past
+	// the reported size; for a selected reference it is the rendered value and
+	// its record.
+	snapshot []byte
+	// version is the recorded version this handle serves and checks against.
+	version string
+	// size is the table's data length, which is what stat reports.
+	size       int64
+	whole      bool
+	sequential bool
+	writeErr   error
 }
 
 func (s *Store) Open(name string, flags int, mode, dirMode os.FileMode) (*Handle, error) {
@@ -57,21 +71,19 @@ func (s *Store) Open(name string, flags int, mode, dirMode os.FileMode) (*Handle
 		return nil, syscall.ESTALE
 	}
 	if r.Boundary != "" {
-		b, _, err := s.check(p, r.Version)
-		if err != nil {
-			return nil, err
+		// A boundary selector needs a nonempty table, which the recorded count
+		// answers without parsing it.
+		meta, e := s.check(p, r.Version)
+		if e != nil {
+			return nil, e
 		}
-		values, err := jsonvalue.Parse(b)
-		if err != nil {
-			return nil, syscall.EIO
-		}
-		if _, err := r.ResolveSteps(len(values)); err != nil {
-			return nil, err
+		if meta.Count == 0 {
+			return nil, syscall.ENOENT
 		}
 	}
 	if r.Append && !writing {
 		if r.Version != "" {
-			if _, _, e = s.check(p, r.Version); e != nil {
+			if _, e = s.check(p, r.Version); e != nil {
 				return nil, e
 			}
 		}
@@ -89,24 +101,36 @@ func (s *Store) Open(name string, flags int, mode, dirMode os.FileMode) (*Handle
 		}
 	}
 	s.epochs[p] = s.epochs[p]
-	h := &Handle{s: s, p: p, r: r, flags: flags, mode: mode, dirMode: dirMode, epoch: s.epochs[p], existed: exists}
+	h := &Handle{s: s, p: p, r: r, flags: flags, mode: mode, dirMode: dirMode, epoch: s.epochs[p], existed: exists, whole: !r.Selected()}
 	if exists {
-		if r.Version != "" {
-			if _, _, e = s.check(p, r.Version); e != nil {
+		meta, e := s.check(p, r.Version)
+		if e != nil {
+			return nil, e
+		}
+		h.version, h.size = meta.Version, meta.Length
+	}
+	if exists && !(writing && flags&os.O_TRUNC != 0) {
+		switch {
+		case h.whole && flags&os.O_WRONLY == 0:
+			data, meta, e := s.readTable(p)
+			if e != nil {
 				return nil, e
 			}
-		}
-		if !writing || flags&os.O_TRUNC == 0 {
-			h.snapshot, e = s.read(name)
+			h.snapshot, h.version, h.size = data, meta.Version, meta.Length
+		case !h.whole:
+			// A selected reference renders one value; the whole-table path
+			// deliberately does not, so a table's reported size stays its data.
+			b, meta, e := s.read(name)
 			if e != nil {
-				if !writing || !errors.Is(e, syscall.ENOENT) {
-					return nil, e
-				}
+				return nil, e
 			}
-			if writing && flags&os.O_APPEND == 0 {
-				h.buffer = append([]byte{}, h.snapshot...)
-			}
+			h.snapshot, h.version, h.size = b, meta.Version, int64(len(b))
 		}
+	}
+	if writing && flags&os.O_TRUNC != 0 {
+		h.size = 0
+		// Truncation discards the recorded version: the staged content replaces it.
+		h.version = ""
 	}
 	h.dirty = writing && (flags&os.O_TRUNC != 0 || !exists)
 	h.sequential = flags&(os.O_TRUNC|os.O_APPEND) != 0 || !exists
@@ -131,18 +155,29 @@ func (h *Handle) ReadAt(b []byte, off int64) (int, error) {
 	if h.flags&os.O_RDWR != 0 && h.dirty {
 		data = h.buffer
 	}
-	if off >= int64(len(data)) {
-		return 0, nil
+	n := 0
+	if off < int64(len(data)) {
+		n = copy(b, data[off:])
 	}
-	return copy(b, data[off:]), nil
+	if h.whole && h.version != "" && n < len(b) {
+		// The metadata record follows the data and is readable past the
+		// reported size, carrying the version this handle serves.
+		trailer := metadata(h.version)
+		at := off + int64(n) - int64(len(data))
+		if at >= 0 && at < int64(len(trailer)) {
+			n += copy(b[n:], trailer[at:])
+		}
+	}
+	return n, nil
 }
 func (h *Handle) Size() int64 {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if h.dirty {
-		return int64(len(h.buffer))
+	if h.whole && h.version != "" {
+		// A whole table reads as data plus the system metadata record.
+		return h.size + int64(len(metadata(h.version)))
 	}
-	return int64(len(h.snapshot))
+	return h.size
 }
 func (h *Handle) WriteAt(b []byte, off int64) (int, error) {
 	h.mu.Lock()
@@ -150,6 +185,7 @@ func (h *Handle) WriteAt(b []byte, off int64) (int, error) {
 	if h.closed || h.flags&(os.O_WRONLY|os.O_RDWR) == 0 {
 		return 0, syscall.EBADF
 	}
+	appending := h.r.Append || h.flags&os.O_APPEND != 0
 	if h.flags&os.O_APPEND != 0 {
 		off = int64(len(h.buffer))
 	}
@@ -169,6 +205,10 @@ func (h *Handle) WriteAt(b []byte, off int64) (int, error) {
 	}
 	copy(h.buffer[off:], b)
 	h.dirty = true
+	if !appending {
+		// An append stages only the delta; the table's size changes at commit.
+		h.size = int64(len(h.buffer))
+	}
 	if h.sequential {
 		if e := jsonvalue.Prefix(h.buffer); e != nil {
 			// Retain rejected staging so close cannot commit an earlier valid prefix.
@@ -196,6 +236,9 @@ func (h *Handle) Truncate(size uint64) error {
 	}
 	h.dirty = true
 	h.writeErr = nil
+	if !h.r.Append && h.flags&os.O_APPEND == 0 {
+		h.size = int64(size)
+	}
 	if size == 0 {
 		h.sequential = true
 	} else {
@@ -238,65 +281,90 @@ func (h *Handle) commit() error {
 	if h.existed && !exists {
 		return syscall.ESTALE
 	}
-	if !exists && h.r.Version != "" {
-		return syscall.ESTALE
+	var data []byte
+	var meta tablemeta.Meta
+	if exists {
+		if data, meta, e = s.readTable(h.p); e != nil {
+			return e
+		}
 	}
-	var current []any
-	if exists && (h.r.Version != "" || h.r.Selected() || h.flags&os.O_APPEND != 0) {
-		b, _, e := s.check(h.p, h.r.Version)
+	if h.r.Version != "" {
+		if !exists {
+			return syscall.ESTALE
+		}
+		if h.r.Version != meta.Version {
+			return syscall.ESTALE
+		}
+	}
+	var result []byte
+	var steps []reference.Step
+	var replaced any
+	switch {
+	case h.r.Append:
+		// One canonical record at the current end; the store mutex covers
+		// resolution and persistence.
+		result = append(result, data...)
+		result = append(result, jsonvalue.Canonical(values[0])...)
+		result = append(result, '\n')
+	case h.flags&os.O_APPEND != 0:
+		result = append(result, data...)
+		for _, v := range values {
+			result = append(result, jsonvalue.Canonical(v)...)
+			result = append(result, '\n')
+		}
+	case h.r.Selected():
+		current, e := jsonvalue.Parse(data)
+		if e != nil {
+			return syscall.EIO
+		}
+		steps, e = h.r.ResolveSteps(len(current))
 		if e != nil {
 			return e
 		}
-		if h.r.Selected() || h.flags&os.O_APPEND != 0 {
-			current, e = jsonvalue.Parse(b)
-			if e != nil {
-				return syscall.EIO
-			}
-		}
-	}
-	steps, e := h.r.ResolveSteps(len(current))
-	if e != nil {
-		return e
-	}
-	result := values
-	if h.r.Append {
-		// The store mutex covers count resolution and persistence.
-		result = append(current, values[0])
-	} else if h.r.Selected() {
 		budget := s.opts.Padding
 		v, e := replace(current, steps, values[0], &budget)
 		if e != nil {
 			return e
 		}
-		result = v.([]any)
-	} else if h.flags&os.O_APPEND != 0 {
-		result = append(current, values...)
+		replaced = v
+		result = jsonvalue.Lines(v.([]any))
+	default:
+		result = jsonvalue.Lines(values)
 	}
-	b, v := versioned(result)
-	if e = s.persist(h.p, b, h.mode, h.dirMode); e != nil {
+	if exists && bytes.Equal(result, data) {
+		// A commit that changes nothing must not publish a new version.
+		if appending := h.r.Append || h.flags&os.O_APPEND != 0; appending {
+			h.buffer = nil
+		}
+		h.dirty = false
+		return nil
+	}
+	next := metaFor(result)
+	if e = s.persist(h.p, result, next, h.mode, h.dirMode); e != nil {
 		if errors.Is(e, ErrDeclaredSecret) {
 			return syscall.EACCES
 		}
 		return e
 	}
-	h.snapshot = b
-	if h.r.Append {
-		h.snapshot = nil
-	} else if h.r.Selected() {
-		selected, err := selectValue(result, steps)
-		if err != nil {
-			return err
-		}
-		h.snapshot = append(append(jsonvalue.Canonical(selected), '\n'), metadata(v)...)
-	}
+	h.version, h.size = next.Version, next.Length
 	h.dirty = false
 	h.existed = true
 	h.epoch = s.epochs[h.p]
 	if h.r.Version != "" {
-		h.r.Version = v
+		h.r.Version = next.Version
 	}
-	if h.flags&os.O_APPEND != 0 {
+	if h.r.Append || h.flags&os.O_APPEND != 0 {
 		h.buffer = nil
+	}
+	switch {
+	case h.whole:
+		h.snapshot = result
+	case replaced != nil:
+		selected, e := selectValue(replaced, steps)
+		if e != nil {
+			return e
+		}
+		h.snapshot = append(append(jsonvalue.Canonical(selected), '\n'), metadata(next.Version)...)
 	}
 	return nil
 }
