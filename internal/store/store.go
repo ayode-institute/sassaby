@@ -19,6 +19,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -67,13 +68,33 @@ func (e *DeclaredSecretError) Error() string {
 func (e *DeclaredSecretError) Unwrap() error { return ErrDeclaredSecret }
 
 type Store struct {
-	mu       sync.Mutex
 	root     *os.Root
 	rootPath string
 	lock     *os.File
 	opts     Options
-	epochs   map[string]uint64
-	fault    error
+
+	// mu guards the lock table, the epoch map and the fault, which are small,
+	// short-lived pieces of shared state. Table operations do not take it.
+	mu     sync.Mutex
+	locks  map[string]*tableLock
+	epochs map[string]uint64
+	fault  error
+
+	// ns orders namespace operations against table mutations: a rename of a
+	// directory cannot interleave with a commit under it, while commits on
+	// different tables run together.
+	ns sync.RWMutex
+
+	// testPersistHook, when set by a test, runs inside a commit while that
+	// table is locked. It exists so a test can prove what does not wait for it.
+	testPersistHook func()
+}
+
+// tableLock serializes mutations of one table. refs keeps the map entry alive
+// while another operation is waiting on it.
+type tableLock struct {
+	mu   sync.Mutex
+	refs int
 }
 type Attr struct {
 	DirectoryIno, DirectoryGen uint64
@@ -120,7 +141,7 @@ func New(source string, opts Options) (*Store, error) {
 		root.Close()
 		return nil, e
 	}
-	return &Store{root: root, rootPath: abs, lock: lock, opts: opts, epochs: map[string]uint64{}}, nil
+	return &Store{root: root, rootPath: abs, lock: lock, opts: opts, locks: map[string]*tableLock{}, epochs: map[string]uint64{}}, nil
 }
 
 // probeAttributes refuses a backing filesystem that cannot record a table's
@@ -147,11 +168,98 @@ func probeAttributes(root *os.Root) error {
 }
 
 func (s *Store) Close() error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	e := s.root.Close()
 	_ = s.lock.Close()
 	return e
+}
+
+// heldLock is one entry of a multi-table lock acquisition.
+type heldLock struct {
+	key  string
+	lock *tableLock
+}
+
+// lockTables serializes mutations of the given tables. Keys are taken in sorted
+// order, so a two-table operation such as rename cannot deadlock against
+// another. The returned function releases them.
+func (s *Store) lockTables(paths ...string) func() {
+	keys := append([]string(nil), paths...)
+	sort.Strings(keys)
+	held := make([]heldLock, 0, len(keys))
+	for _, key := range keys {
+		if len(held) > 0 && held[len(held)-1].key == key {
+			continue
+		}
+		s.mu.Lock()
+		l := s.locks[key]
+		if l == nil {
+			l = &tableLock{}
+			s.locks[key] = l
+		}
+		l.refs++
+		s.mu.Unlock()
+		l.mu.Lock()
+		held = append(held, heldLock{key: key, lock: l})
+	}
+	return func() {
+		for i := len(held) - 1; i >= 0; i-- {
+			held[i].lock.mu.Unlock()
+		}
+		s.mu.Lock()
+		for _, h := range held {
+			h.lock.refs--
+			if h.lock.refs == 0 {
+				delete(s.locks, h.key)
+			}
+		}
+		s.mu.Unlock()
+	}
+}
+
+// epoch reports the rename generation of a table, initializing it so a later
+// rename of a containing directory is recorded against it.
+func (s *Store) epoch(p string) uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	v, ok := s.epochs[p]
+	if !ok {
+		s.epochs[p] = 0
+	}
+	return v
+}
+
+func (s *Store) bumpEpoch(p string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.epochs[p]++
+}
+
+// bumpEpochsUnder invalidates open writers beneath a renamed directory.
+func (s *Store) bumpEpochsUnder(prefixes ...string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for p := range s.epochs {
+		for _, prefix := range prefixes {
+			if strings.HasPrefix(p, prefix+"/") {
+				s.epochs[p]++
+			}
+		}
+	}
+}
+
+// poison records a failure after which no further mutation may be promised.
+func (s *Store) poison(e error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.fault == nil {
+		s.fault = e
+	}
+}
+
+func (s *Store) poisoned() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.fault
 }
 func split(name string) (string, reference.Ref, error) {
 	var r reference.Ref
@@ -249,35 +357,37 @@ func metaFor(data []byte) tablemeta.Meta {
 	return tablemeta.Meta{Version: tablemeta.Version(data), Length: int64(len(data)), Count: tablemeta.Count(data)}
 }
 
-// tableState opens a table and returns its recorded metadata without reading the
-// content, so a version check or a stat costs one open and one getxattr.
-func (s *Store) tableState(p string) (int64, tablemeta.Meta, error) {
+// tableState opens a table once and returns its descriptor's FileInfo with its
+// recorded metadata, so a version check or a stat costs one open and one
+// getxattr. The FileInfo is returned even when the metadata is unusable, so a
+// caller can still describe an unconverted table.
+func (s *Store) tableState(p string) (os.FileInfo, tablemeta.Meta, error) {
 	f, e := s.root.OpenFile(p, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
 	if e != nil {
-		return 0, tablemeta.Meta{}, e
+		return nil, tablemeta.Meta{}, e
 	}
 	defer f.Close()
 	info, e := f.Stat()
 	if e != nil {
-		return 0, tablemeta.Meta{}, e
+		return nil, tablemeta.Meta{}, e
 	}
 	if !info.Mode().IsRegular() {
-		return 0, tablemeta.Meta{}, syscall.EINVAL
+		return info, tablemeta.Meta{}, syscall.EINVAL
 	}
 	if info.Size() > s.opts.MaxBytes {
-		return 0, tablemeta.Meta{}, syscall.EFBIG
+		return info, tablemeta.Meta{}, syscall.EFBIG
 	}
 	meta, e := tablemeta.Get(f)
 	if errors.Is(e, tablemeta.ErrAbsent) {
-		return 0, tablemeta.Meta{}, ErrUnmigrated
+		return info, tablemeta.Meta{}, ErrUnmigrated
 	}
 	if e != nil {
-		return 0, tablemeta.Meta{}, e
+		return info, tablemeta.Meta{}, e
 	}
 	if meta.Length != info.Size() {
-		return 0, tablemeta.Meta{}, fmt.Errorf("%w: recorded length %d does not match size %d", ErrUnmigrated, meta.Length, info.Size())
+		return info, tablemeta.Meta{}, fmt.Errorf("%w: recorded length %d does not match size %d", ErrUnmigrated, meta.Length, info.Size())
 	}
-	return info.Size(), meta, nil
+	return info, meta, nil
 }
 
 // readTable returns a table's canonical data and its recorded metadata. The
@@ -337,9 +447,11 @@ func (s *Store) check(p, expected string) (tablemeta.Meta, error) {
 	}
 	return meta, nil
 }
+
+// Read returns the readable form of a reference. A read is one open of one
+// inode, so it needs no lock: the bytes and the version it reports come from
+// the same generation.
 func (s *Store) Read(name string) ([]byte, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	b, _, e := s.read(name)
 	return b, e
 }
@@ -418,8 +530,6 @@ func (s *Store) read(name string) ([]byte, tablemeta.Meta, error) {
 	return append(out, metadata(meta.Version)...), meta, nil
 }
 func (s *Store) Stat(name string) (Attr, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	if validDir(name) {
 		p, e := s.resolve(name, true)
 		if e != nil {
@@ -435,6 +545,34 @@ func (s *Store) Stat(name string) (Attr, error) {
 	if e != nil {
 		return Attr{}, e
 	}
+	if !r.Selected() {
+		// A table reads as its data followed by the system metadata record, so
+		// the size the mount presents includes that record. The backing file
+		// holds the data only; the record is synthesized from the attribute.
+		// One open yields both the attributes and the recorded version.
+		info, meta, e := s.tableState(p)
+		if e != nil {
+			if errors.Is(e, ErrUnmigrated) && info != nil && r.Version == "" {
+				// An unconverted table still lists; reading it reports why.
+				a := attr(info)
+				a.Mode = (a.Mode & 07777) | syscall.S_IFREG
+				a.Nlink = 1
+				return a, nil
+			}
+			if r.Version != "" && errors.Is(e, os.ErrNotExist) {
+				return Attr{}, syscall.ESTALE
+			}
+			return Attr{}, e
+		}
+		if r.Version != "" && r.Version != meta.Version {
+			return Attr{}, syscall.ESTALE
+		}
+		a := attr(info)
+		a.Mode = (a.Mode & 07777) | syscall.S_IFREG
+		a.Nlink = 1
+		a.Size = uint64(meta.Length) + uint64(len(metadata(meta.Version)))
+		return a, nil
+	}
 	info, e := s.root.Stat(p)
 	if e != nil {
 		if r.Version != "" && errors.Is(e, os.ErrNotExist) {
@@ -445,24 +583,6 @@ func (s *Store) Stat(name string) (Attr, error) {
 	a := attr(info)
 	a.Mode = (a.Mode & 07777) | syscall.S_IFREG
 	a.Nlink = 1
-	if !r.Selected() {
-		// A table reads as its data followed by the system metadata record, so
-		// the size the mount presents includes that record. The backing file
-		// holds the data only; the record is synthesized from the attribute.
-		_, meta, e := s.tableState(p)
-		if e != nil {
-			if errors.Is(e, ErrUnmigrated) && r.Version == "" {
-				// An unconverted table still lists; reading it reports why.
-				return a, nil
-			}
-			return Attr{}, e
-		}
-		if r.Version != "" && r.Version != meta.Version {
-			return Attr{}, syscall.ESTALE
-		}
-		a.Size = uint64(meta.Length) + uint64(len(metadata(meta.Version)))
-		return a, nil
-	}
 	b, _, e := s.read(name)
 	if e != nil {
 		if errors.Is(e, syscall.EIO) && r.Version == "" {
@@ -474,8 +594,6 @@ func (s *Store) Stat(name string) (Attr, error) {
 	return a, nil
 }
 func (s *Store) List(name string) ([]Entry, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	if !validDir(name) {
 		return nil, syscall.EINVAL
 	}
@@ -531,7 +649,7 @@ func (s *Store) syncDir(p string) error {
 }
 func (s *Store) durable(p string) error {
 	if e := s.syncDir(p); e != nil {
-		s.fault = e
+		s.poison(e)
 		return e
 	}
 	return nil
@@ -550,7 +668,7 @@ func writable(info os.FileInfo) error {
 // the temporary inode before the rename, so one rename publishes content and
 // version together. A post-publication sync error poisons mutations.
 func (s *Store) persist(p string, data []byte, meta tablemeta.Meta, mode, dirMode os.FileMode) error {
-	if s.fault != nil {
+	if s.poisoned() != nil {
 		return syscall.EIO
 	}
 	if int64(len(data)) > s.opts.MaxBytes {

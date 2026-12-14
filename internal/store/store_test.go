@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -613,5 +614,106 @@ func TestNoImplicitDirectories(t *testing.T) {
 	}
 	if got := data(t, s, "@pets"); got != "true\n" {
 		t.Fatal(got)
+	}
+}
+
+// A commit holds only its own table. Reads, stats and commits of other tables
+// must not wait for it; that is the property the store-wide mutex gave up.
+func TestCommitDoesNotBlockAnotherTable(t *testing.T) {
+	s, _ := fixture(t)
+	write(t, s, "@a", "true")
+	write(t, s, "@b", "true")
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var fired atomic.Bool
+	s.testPersistHook = func() {
+		// Only the first commit pauses; sync.Once would block the second one
+		// behind the first, which is the thing under test.
+		if fired.CompareAndSwap(false, true) {
+			close(entered)
+			<-release
+		}
+	}
+
+	commit := make(chan error, 1)
+	go func() {
+		h, e := s.Open("@a[_count]", os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600, 0700)
+		if e != nil {
+			commit <- e
+			return
+		}
+		defer h.Release()
+		if _, e = h.WriteAt([]byte("1"), 0); e != nil {
+			commit <- e
+			return
+		}
+		commit <- h.Commit()
+	}()
+	<-entered
+
+	// The paused commit has not published, so @a still reads as its old content.
+	done := make(chan string, 4)
+	go func() {
+		b, e := s.Read("@a")
+		switch {
+		case e != nil:
+			done <- "read @a: " + e.Error()
+		case string(b) != "true\n"+string(metadata(tablemeta.Version([]byte("true\n")))):
+			done <- "read @a returned unexpected content"
+		default:
+			done <- ""
+		}
+	}()
+	go func() {
+		if _, e := s.Read("@b"); e != nil {
+			done <- "read @b: " + e.Error()
+		} else {
+			done <- ""
+		}
+	}()
+	go func() {
+		if _, e := s.Stat("@b"); e != nil {
+			done <- "stat @b: " + e.Error()
+		} else {
+			done <- ""
+		}
+	}()
+	go func() {
+		h, e := s.Open("@b[_count]", os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600, 0700)
+		if e != nil {
+			done <- "open @b: " + e.Error()
+			return
+		}
+		defer h.Release()
+		if _, e = h.WriteAt([]byte("2"), 0); e != nil {
+			done <- "write @b: " + e.Error()
+			return
+		}
+		if e = h.Commit(); e != nil {
+			done <- "commit @b: " + e.Error()
+			return
+		}
+		done <- ""
+	}()
+	for i := 0; i < 4; i++ {
+		select {
+		case msg := <-done:
+			if msg != "" {
+				t.Fatal(msg)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("an operation on another table waited for the paused commit")
+		}
+	}
+	close(release)
+	if e := <-commit; e != nil {
+		t.Fatal(e)
+	}
+	if got := data(t, s, "@a"); got != "true\n1\n" {
+		t.Fatalf("@a after commit %q", got)
+	}
+	if got := data(t, s, "@b"); got != "true\n2\n" {
+		t.Fatalf("@b after concurrent commit %q", got)
 	}
 }

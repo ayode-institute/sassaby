@@ -45,8 +45,6 @@ type Handle struct {
 }
 
 func (s *Store) Open(name string, flags int, mode, dirMode os.FileMode) (*Handle, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	p, r, e := split(name)
 	if e != nil {
 		return nil, e
@@ -100,31 +98,38 @@ func (s *Store) Open(name string, flags int, mode, dirMode os.FileMode) (*Handle
 			return nil, e
 		}
 	}
-	s.epochs[p] = s.epochs[p]
-	h := &Handle{s: s, p: p, r: r, flags: flags, mode: mode, dirMode: dirMode, epoch: s.epochs[p], existed: exists, whole: !r.Selected()}
+	h := &Handle{s: s, p: p, r: r, flags: flags, mode: mode, dirMode: dirMode, epoch: s.epoch(p), existed: exists, whole: !r.Selected()}
 	if exists {
-		meta, e := s.check(p, r.Version)
+		// One open yields the recorded state and, for a readable handle, the
+		// bytes it describes, so a version and its content always come from the
+		// same generation.
+		var meta tablemeta.Meta
+		switch {
+		case writing && flags&os.O_TRUNC != 0:
+			_, meta, e = s.tableState(p)
+		case h.whole && flags&os.O_WRONLY != 0:
+			// A write-only append handle never reads the table.
+			_, meta, e = s.tableState(p)
+		case h.whole:
+			var data []byte
+			data, meta, e = s.readTable(p)
+			if e == nil {
+				h.snapshot = data
+			}
+		default:
+			// A selected reference renders one value; the whole-table path
+			// deliberately does not, so a table's reported size stays its data.
+			h.snapshot, meta, e = s.read(name)
+		}
 		if e != nil {
 			return nil, e
 		}
+		if r.Version != "" && r.Version != meta.Version {
+			return nil, syscall.ESTALE
+		}
 		h.version, h.size = meta.Version, meta.Length
-	}
-	if exists && !(writing && flags&os.O_TRUNC != 0) {
-		switch {
-		case h.whole && flags&os.O_WRONLY == 0:
-			data, meta, e := s.readTable(p)
-			if e != nil {
-				return nil, e
-			}
-			h.snapshot, h.version, h.size = data, meta.Version, meta.Length
-		case !h.whole:
-			// A selected reference renders one value; the whole-table path
-			// deliberately does not, so a table's reported size stays its data.
-			b, meta, e := s.read(name)
-			if e != nil {
-				return nil, e
-			}
-			h.snapshot, h.version, h.size = b, meta.Version, int64(len(b))
+		if !h.whole && h.snapshot != nil {
+			h.size = int64(len(h.snapshot))
 		}
 	}
 	if writing && flags&os.O_TRUNC != 0 {
@@ -265,12 +270,17 @@ func (h *Handle) commit() error {
 		return fmt.Errorf("%w: selector writes require exactly one JSON value; received %d", syscall.EINVAL, len(values))
 	}
 	s := h.s
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.fault != nil {
+	// A commit is a read-modify-write of one table: it excludes mutations of
+	// that table, and namespace operations that could rename it, but nothing
+	// else.
+	s.ns.RLock()
+	defer s.ns.RUnlock()
+	unlock := s.lockTables(h.p)
+	defer unlock()
+	if s.poisoned() != nil {
 		return syscall.EIO
 	}
-	if h.existed && s.epochs[h.p] != h.epoch {
+	if h.existed && s.epoch(h.p) != h.epoch {
 		return syscall.ESTALE
 	}
 	_, e = s.root.Stat(h.p)
@@ -345,6 +355,9 @@ func (h *Handle) commit() error {
 		return nil
 	}
 	next := metaFor(result)
+	if s.testPersistHook != nil {
+		s.testPersistHook()
+	}
 	if e = s.persist(h.p, result, next, h.mode, h.dirMode); e != nil {
 		if errors.Is(e, ErrDeclaredSecret) {
 			return syscall.EACCES
@@ -354,7 +367,7 @@ func (h *Handle) commit() error {
 	h.version, h.size = next.Version, next.Length
 	h.dirty = false
 	h.existed = true
-	h.epoch = s.epochs[h.p]
+	h.epoch = s.epoch(h.p)
 	if h.r.Version != "" {
 		h.r.Version = next.Version
 	}

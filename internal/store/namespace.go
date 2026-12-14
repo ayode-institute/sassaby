@@ -18,12 +18,12 @@ import (
 )
 
 func (s *Store) Delete(name string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.fault != nil {
-		return syscall.EIO
-	}
 	if validDir(name) {
+		s.ns.Lock()
+		defer s.ns.Unlock()
+		if s.poisoned() != nil {
+			return syscall.EIO
+		}
 		p, e := s.resolve(name, false)
 		if e != nil {
 			return e
@@ -51,6 +51,18 @@ func (s *Store) Delete(name string) error {
 		_, _, e := s.read(name)
 		return e
 	}
+	// A record removal rewrites the table, so it is a data mutation; removing a
+	// whole table is a namespace change.
+	if r.Selected() {
+		s.ns.RLock()
+		defer s.ns.RUnlock()
+	} else {
+		s.ns.Lock()
+		defer s.ns.Unlock()
+	}
+	if s.poisoned() != nil {
+		return syscall.EIO
+	}
 	entry, e := s.resolve(p, false)
 	if e != nil {
 		return e
@@ -64,7 +76,7 @@ func (s *Store) Delete(name string) error {
 			if e = s.root.Remove(entry); e != nil {
 				return e
 			}
-			s.epochs[entry]++
+			s.bumpEpoch(entry)
 			return s.durable(path.Dir(entry))
 		}
 	}
@@ -73,6 +85,8 @@ func (s *Store) Delete(name string) error {
 		return e
 	}
 	if r.Selected() {
+		unlock := s.lockTables(target)
+		defer unlock()
 		if _, e := s.check(target, r.Version); e != nil {
 			return e
 		}
@@ -112,13 +126,13 @@ func (s *Store) Delete(name string) error {
 	if e = s.root.Remove(entry); e != nil {
 		return e
 	}
-	s.epochs[entry]++
+	s.bumpEpoch(entry)
 	return s.durable(path.Dir(entry))
 }
 func (s *Store) Mkdir(name string, mode os.FileMode) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.fault != nil {
+	s.ns.Lock()
+	defer s.ns.Unlock()
+	if s.poisoned() != nil {
 		return syscall.EIO
 	}
 	if !validDir(name) || name == "" || name == "." {
@@ -137,9 +151,9 @@ func (s *Store) Mkdir(name string, mode os.FileMode) error {
 	return s.durable(path.Dir(p))
 }
 func (s *Store) Rmdir(name string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.fault != nil {
+	s.ns.Lock()
+	defer s.ns.Unlock()
+	if s.poisoned() != nil {
 		return syscall.EIO
 	}
 	if !validDir(name) || name == "" || name == "." {
@@ -162,9 +176,9 @@ func (s *Store) Rmdir(name string) error {
 	return s.durable(path.Dir(p))
 }
 func (s *Store) Rename(from, to string, dirMode os.FileMode) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.fault != nil {
+	s.ns.Lock()
+	defer s.ns.Unlock()
+	if s.poisoned() != nil {
 		return syscall.EIO
 	}
 	src, dst := from, to
@@ -235,23 +249,19 @@ func (s *Store) Rename(from, to string, dirMode os.FileMode) error {
 	if e = s.root.Rename(src, dst); e != nil {
 		return e
 	}
-	s.epochs[src]++
-	s.epochs[dst]++
+	s.bumpEpoch(src)
+	s.bumpEpoch(dst)
 	// Open writers under renamed directories are conservatively invalidated.
-	for p := range s.epochs {
-		if strings.HasPrefix(p, src+"/") || strings.HasPrefix(p, dst+"/") {
-			s.epochs[p]++
-		}
-	}
+	s.bumpEpochsUnder(src, dst)
 	if e = s.durable(path.Dir(src)); e != nil {
 		return e
 	}
 	return s.durable(path.Dir(dst))
 }
 func (s *Store) Times(name string, atime, mtime *time.Time) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.fault != nil {
+	s.ns.RLock()
+	defer s.ns.RUnlock()
+	if s.poisoned() != nil {
 		return syscall.EIO
 	}
 	p := name
@@ -278,6 +288,8 @@ func (s *Store) Times(name string, atime, mtime *time.Time) error {
 	if e != nil {
 		return e
 	}
+	unlock := s.lockTables(p)
+	defer unlock()
 	f, e := s.root.OpenFile(p, os.O_RDONLY|unix.O_NOFOLLOW, 0)
 	if e != nil {
 		return e
@@ -305,9 +317,9 @@ func (s *Store) Times(name string, atime, mtime *time.Time) error {
 	return f.Sync()
 }
 func (s *Store) Chmod(name string, mode uint32) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.fault != nil {
+	s.ns.RLock()
+	defer s.ns.RUnlock()
+	if s.poisoned() != nil {
 		return syscall.EIO
 	}
 	p := name
@@ -334,6 +346,8 @@ func (s *Store) Chmod(name string, mode uint32) error {
 	if e != nil {
 		return e
 	}
+	unlock := s.lockTables(p)
+	defer unlock()
 	f, e := s.root.OpenFile(p, os.O_RDONLY|unix.O_NOFOLLOW, 0)
 	if e != nil {
 		return e
