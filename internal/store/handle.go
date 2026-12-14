@@ -283,7 +283,11 @@ func (h *Handle) commit() error {
 	}
 	var data []byte
 	var meta tablemeta.Meta
-	if exists {
+	// Only a commit that needs the current content reads it. A plain whole-file
+	// replacement does not: it is about to replace everything, so reading the
+	// table first would add a full read to a write-only path.
+	needData := h.r.Version != "" || h.r.Selected() || h.r.Append || h.flags&os.O_APPEND != 0
+	if exists && needData {
 		if data, meta, e = s.readTable(h.p); e != nil {
 			return e
 		}
@@ -331,8 +335,9 @@ func (h *Handle) commit() error {
 	default:
 		result = jsonvalue.Lines(values)
 	}
-	if exists && bytes.Equal(result, data) {
-		// A commit that changes nothing must not publish a new version.
+	if needData && exists && bytes.Equal(result, data) {
+		// A commit that changes nothing must not publish a new version. This is
+		// only decidable when the current content was read above.
 		if appending := h.r.Append || h.flags&os.O_APPEND != 0; appending {
 			h.buffer = nil
 		}

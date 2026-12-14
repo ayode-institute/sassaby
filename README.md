@@ -325,7 +325,9 @@ afterwards.
 
 The conversion is per-file atomic: the new content is written beside the
 original, the attribute is set on that inode, the file is synced, and one rename
-publishes it. The run is idempotent and reports what it did. It refuses a file it
+publishes it. The run is idempotent and reports what it did, but a re-run
+verifies each converted table by reading it, so it costs a full pass over the
+tree even when nothing changes. It refuses a file it
 cannot convert — a metadata record whose token does not describe its data,
 non-canonical content without one, a hard-linked table, a file beyond
 `--max-bytes`, or a filesystem that cannot record the attribute — and exits
@@ -386,6 +388,10 @@ not read the table:
 
 An existing empty file has count zero. Reading the count of a missing file
 returns `ENOENT`. Writes and deletion of `._count` return `EROFS`.
+
+Because the count is recorded rather than counted, `._count`, `._first` and
+`._last` do not parse the table and still answer when its data is malformed;
+selector reads of that same table return `EIO`.
 
 `@pets[_count]` accepts exactly one JSON value after stripping optional trailing
 metadata. It resolves the end index at commit under the store's mutation lock,

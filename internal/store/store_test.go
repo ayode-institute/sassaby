@@ -270,6 +270,23 @@ func TestAppendMaintainsRecordedCount(t *testing.T) {
 	}
 }
 
+// A whole-file replacement does not read the table it replaces, so it must still
+// publish when the replacement has no records: the empty result must not be
+// mistaken for "nothing changed".
+func TestEmptyReplacementTruncates(t *testing.T) {
+	s, _ := fixture(t)
+	write(t, s, "@pets", "true\nfalse")
+	if e := s.Write("@pets", nil, false); e != nil {
+		t.Fatal(e)
+	}
+	if got := data(t, s, "@pets"); got != "" {
+		t.Fatalf("content %q", got)
+	}
+	if got := data(t, s, "@pets._count"); got != "0\n" {
+		t.Fatalf("count %q", got)
+	}
+}
+
 // A table reads as its data followed by the system metadata record, and the
 // size the mount presents includes that record: readers that trust st_size —
 // cat, cp, tail — must receive the version, which is how a precondition is
