@@ -191,3 +191,36 @@ func TestCommandsRequireSocketAndWhere(t *testing.T) {
 		t.Fatal("select without a predicate succeeded")
 	}
 }
+
+// A transfer destination inside the Sassaby store or mount is refused before
+// anything is written: the flat log must not be a second table write.
+func TestTransferRefusesDestinationInsideRoot(t *testing.T) {
+	root := t.TempDir()
+	s, err := store.New(root, store.Options{Padding: store.DefaultPadding})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	if err := s.Write("@leases", []byte(leaseRows), false); err != nil {
+		t.Fatal(err)
+	}
+	socket := filepath.Join(t.TempDir(), "control.sock")
+	server, err := control.Serve(s, socket, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = server.Close() })
+
+	destination := filepath.Join(root, "leases.jsonl")
+	var stdout, stderr bytes.Buffer
+	err = transferCommand([]string{"--socket", socket, "--where", `.issue = "o/p#1"`, "--to", destination, "@leases"}, &stdout, &stderr)
+	if err == nil || !strings.Contains(err.Error(), "inside the Sassaby store") {
+		t.Fatalf("transfer = %v, want a destination refusal", err)
+	}
+	if _, statErr := os.Stat(destination); !os.IsNotExist(statErr) {
+		t.Fatalf("refused transfer wrote %s: %v", destination, statErr)
+	}
+	if got := data(t, s, "@leases"); got != leaseRows {
+		t.Fatalf("table = %q", got)
+	}
+}

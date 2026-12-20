@@ -150,7 +150,7 @@ func run(args []string) error {
 	}
 	defer s.Close()
 	if *controlSocket != "" {
-		controlServer, e := control.Serve(s, *controlSocket)
+		controlServer, e := control.Serve(s, *controlSocket, sourceAbs, point)
 		if e != nil {
 			return e
 		}

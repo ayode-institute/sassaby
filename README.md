@@ -454,10 +454,12 @@ sassaby transfer --socket "$SOCK" \
 4. delete the selected records if the collection is still that version.
 
 The destination is a plain file chosen by the CLI; the daemon never writes
-outside the store. There is no cross-file transaction: a crash after the log
-write can leave the records in both places, and a retry deduplicates the log
-before retrying the delete. A concurrent append changes the version, so the
-delete is refused with `ESTALE`; rerun the transfer.
+outside the store. The daemon reports its backing and mount roots on an `info`
+request, and `transfer` refuses a destination under either one, so a typo cannot
+turn the flat log into a second write through the mount. There is no cross-file
+transaction: a crash after the log write can leave the records in both places,
+and a retry deduplicates the log before retrying the delete. A concurrent append
+changes the version, so the delete is refused with `ESTALE`; rerun the transfer.
 
 ### Protocol
 
@@ -465,6 +467,7 @@ The control protocol is newline-delimited JSON, version 1, one request per
 connection:
 
 ```json
+{"v":1,"op":"info"}
 {"v":1,"op":"select","path":"_index/@pendingLeases","where":".issue=\"o/p#1\""}
 {"v":1,"op":"delete","path":"_index/@pendingLeases","where":".issue=\"o/p#1\"","ifVersion":"..."}
 ```

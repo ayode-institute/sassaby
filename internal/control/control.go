@@ -54,6 +54,7 @@ type Request struct {
 // Response is the result of one control operation.
 type Response struct {
 	Version string            `json:"version,omitempty"`
+	Roots   []string          `json:"roots,omitempty"`
 	Records []json.RawMessage `json:"records,omitempty"`
 	Count   int               `json:"count,omitempty"`
 	Errno   string            `json:"errno,omitempty"`
@@ -100,6 +101,7 @@ type Server struct {
 	once     sync.Once
 	mu       sync.Mutex
 	conns    map[*net.UnixConn]struct{}
+	roots    []string
 	closing  bool
 	err      error
 }
@@ -108,7 +110,7 @@ type Server struct {
 //
 // The path must be absolute. An existing socket is accepted only when no other
 // process answers on it; a live socket is refused rather than replaced.
-func Serve(s *store.Store, path string) (*Server, error) {
+func Serve(s *store.Store, path string, roots ...string) (*Server, error) {
 	if s == nil {
 		return nil, fmt.Errorf("control server needs a store")
 	}
@@ -139,7 +141,7 @@ func Serve(s *store.Store, path string) (*Server, error) {
 		_ = listener.Close()
 		return nil, fmt.Errorf("set control socket permissions: %w", err)
 	}
-	srv := &Server{store: s, path: path, listener: listener, conns: map[*net.UnixConn]struct{}{}}
+	srv := &Server{store: s, path: path, listener: listener, conns: map[*net.UnixConn]struct{}{}, roots: append([]string(nil), roots...)}
 	srv.wg.Add(1)
 	go srv.serve()
 	return srv, nil
@@ -259,16 +261,19 @@ func (s *Server) execute(request Request) Response {
 	if request.V != ProtocolVersion {
 		return Response{Errno: "EINVAL", Error: fmt.Sprintf("unsupported protocol version %d", request.V)}
 	}
+	switch request.Op {
+	case "info":
+		return Response{Roots: append([]string(nil), s.roots...)}
+	case "select", "delete":
+	default:
+		return Response{Errno: "EINVAL", Error: fmt.Sprintf("unknown operation %q", request.Op)}
+	}
 	if strings.TrimSpace(request.Path) == "" {
 		return Response{Errno: "EINVAL", Error: "path is required"}
 	}
-	var filter predicate.Predicate
-	if request.Op == "select" || request.Op == "delete" {
-		var err error
-		filter, err = predicate.Parse(request.Where)
-		if err != nil {
-			return Response{Errno: "EINVAL", Error: err.Error()}
-		}
+	filter, err := predicate.Parse(request.Where)
+	if err != nil {
+		return Response{Errno: "EINVAL", Error: err.Error()}
 	}
 	switch request.Op {
 	case "select":
@@ -283,9 +288,8 @@ func (s *Server) execute(request Request) Response {
 			return Response{Errno: errnoName(err), Error: err.Error()}
 		}
 		return Response{Version: version, Records: records, Count: len(records)}
-	default:
-		return Response{Errno: "EINVAL", Error: fmt.Sprintf("unknown operation %q", request.Op)}
 	}
+	return Response{Errno: "EINVAL", Error: "unknown operation"}
 }
 
 func peerUID(conn *net.UnixConn) (uint32, error) {
@@ -331,6 +335,16 @@ func NewClient(path string) (*Client, error) {
 		return nil, fmt.Errorf("control socket path must be a clean absolute path")
 	}
 	return &Client{path: path}, nil
+}
+
+// Info returns the roots the server considers its store and mount. A transfer
+// destination under any of them is refused by the CLI.
+func (c *Client) Info() ([]string, error) {
+	response, err := c.call(Request{V: ProtocolVersion, Op: "info"})
+	if err != nil {
+		return nil, err
+	}
+	return response.Roots, nil
 }
 
 // Select returns matching records and the source version.

@@ -159,9 +159,23 @@ func transferCommand(args []string, stdout, stderr io.Writer) error {
 	if _, err := parseWhere(*where); err != nil {
 		return err
 	}
+	destination := *to
 	client, err := newControlClient(*socket)
 	if err != nil {
 		return err
+	}
+	roots, err := client.Info()
+	if err != nil {
+		return err
+	}
+	destinationAbs, err := filepath.Abs(destination)
+	if err != nil {
+		return fmt.Errorf("resolve transfer destination: %w", err)
+	}
+	for _, root := range roots {
+		if under(root, destinationAbs) {
+			return fmt.Errorf("transfer destination %s is inside the Sassaby store or mount %s", destination, root)
+		}
 	}
 	records, version, err := client.Select(f.Arg(0), *where)
 	if err != nil {
@@ -170,7 +184,6 @@ func transferCommand(args []string, stdout, stderr io.Writer) error {
 	if *ifVersion != "" && *ifVersion != version {
 		return fmt.Errorf("if-version %s does not match the selected snapshot %s", *ifVersion, version)
 	}
-	destination := *to
 	parent := filepath.Dir(destination)
 	if *mkdir {
 		if err := os.MkdirAll(parent, 0o700); err != nil {

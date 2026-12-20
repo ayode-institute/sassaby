@@ -219,3 +219,28 @@ func TestMountedControlSocket(t *testing.T) {
 		t.Fatalf("mounted table = %q", body)
 	}
 }
+
+func TestInfoReportsRoots(t *testing.T) {
+	s, err := store.New(t.TempDir(), store.Options{Padding: store.DefaultPadding})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	socket := filepath.Join(t.TempDir(), "control.sock")
+	server, err := Serve(s, socket, "/one", "/two")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+	client, err := NewClient(socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	roots, err := client.Info()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(roots) != 2 || roots[0] != "/one" || roots[1] != "/two" {
+		t.Fatalf("roots = %q", roots)
+	}
+}
