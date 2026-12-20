@@ -19,6 +19,8 @@ and it exposes per-table locks and a migration tool.
 | `cmd/sassaby` | the store binary and CLI |
 | `cmd/sassaby-migrate` | the migration tool |
 | `internal/store` | the durable store and its invariants |
+| `internal/predicate` | the constrained jq-style selection grammar |
+| `internal/control` | the local Unix control socket and client |
 | `internal/mount` | the mounted filesystem |
 | `internal/tablemeta` | table metadata and attributes |
 | `internal/reference` | cross-record references |
@@ -33,6 +35,7 @@ and it exposes per-table locks and a migration tool.
 | `make check` | headers, `go vet ./...`, installer syntax, installer contract |
 | `make test` | the full suite under the race detector |
 | `make test-fuse` | filesystem behaviour, on Linux with accessible `/dev/fuse` |
+| `sassaby select`/`delete`/`transfer` | predicate selection and atomic deletion through the mount daemon's control socket |
 | `make build` | both binaries build |
 
 ## Environment

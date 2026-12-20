@@ -11,6 +11,7 @@ import (
 	"flag"
 	"fmt"
 	"github.com/ayode-institute/sassaby"
+	"github.com/ayode-institute/sassaby/internal/control"
 	"github.com/ayode-institute/sassaby/internal/mount"
 	"github.com/ayode-institute/sassaby/internal/store"
 	"github.com/ayode-institute/sassaby/redact"
@@ -33,13 +34,20 @@ func run(args []string) error {
 		return nil
 	}
 	if len(args) == 0 || args[0] == "--help" || args[0] == "help" {
-		fmt.Println("Usage: sassaby --license (show project and dependency licenses)\n       sassaby mount MOUNTPOINT --source DIRECTORY [--max-padding 1048576] [--max-bytes 67108864] [--debug]\nRuns in the foreground. Unmount with fusermount3 -u MOUNTPOINT.\n       sassaby write [--append] PATH < input.json (validates input and checks commit errors)")
+		fmt.Println("Usage: sassaby --license (show project and dependency licenses)\n       sassaby mount MOUNTPOINT --source DIRECTORY [--control-socket PATH] [--max-padding 1048576] [--max-bytes 67108864] [--debug]\nRuns in the foreground. Unmount with fusermount3 -u MOUNTPOINT.\n       sassaby write [--append] PATH < input.json (validates input and checks commit errors)\n       sassaby select --socket PATH --where EXPR [--json] PATH\n       sassaby delete --socket PATH --where EXPR [--if-version TOKEN] [--json] PATH\n       sassaby transfer --socket PATH --where EXPR --to LOG [--mkdir] [--if-version TOKEN] [--json] PATH")
 		return nil
 	}
-	if args[0] == "write" {
+	switch args[0] {
+	case "write":
 		return writeCommand(args[1:], os.Stdin)
-	}
-	if args[0] != "mount" {
+	case "select":
+		return selectCommand(args[1:], os.Stdout, os.Stderr)
+	case "delete":
+		return deleteCommand(args[1:], os.Stdout, os.Stderr)
+	case "transfer":
+		return transferCommand(args[1:], os.Stdout, os.Stderr)
+	case "mount":
+	default:
 		return fmt.Errorf("unknown command %q", args[0])
 	}
 	f := flag.NewFlagSet("mount", flag.ContinueOnError)
@@ -47,6 +55,7 @@ func run(args []string) error {
 	padding := f.Uint64("max-padding", store.DefaultPadding, "maximum aggregate padding entries per commit")
 	limit := f.Int64("max-bytes", store.DefaultMaxBytes, "maximum input/backing file bytes")
 	debug := f.Bool("debug", false, "trace FUSE requests")
+	controlSocket := f.String("control-socket", "", "absolute Unix socket for predicate select/delete clients")
 	var redactEnv, redactPairs stringList
 	f.Var(&redactEnv, "redact-env", "environment name whose value must never be persisted (repeatable)")
 	f.Var(&redactPairs, "redact-value", "LABEL=VALUE that must never be persisted (repeatable; prefer --redact-env)")
@@ -121,12 +130,33 @@ func run(args []string) error {
 		}
 		secrets[label] = value
 	}
+	if *controlSocket != "" {
+		if !filepath.IsAbs(*controlSocket) || filepath.Clean(*controlSocket) != *controlSocket {
+			return fmt.Errorf("--control-socket must be a clean absolute path")
+		}
+		socketParent, e := filepath.EvalSymlinks(filepath.Dir(*controlSocket))
+		if e != nil {
+			return fmt.Errorf("--control-socket parent: %w", e)
+		}
+		resolvedSocket := filepath.Join(socketParent, filepath.Base(*controlSocket))
+		if under(point, resolvedSocket) || under(sourceAbs, resolvedSocket) {
+			return fmt.Errorf("--control-socket must be outside the mount point and backing store")
+		}
+	}
 	s, e := store.New(sourceAbs, store.Options{Padding: *padding, MaxBytes: *limit,
 		Redactions: redact.New(secrets)})
 	if e != nil {
 		return e
 	}
 	defer s.Close()
+	if *controlSocket != "" {
+		controlServer, e := control.Serve(s, *controlSocket, sourceAbs, point)
+		if e != nil {
+			return e
+		}
+		defer controlServer.Close()
+		fmt.Fprintf(os.Stderr, "Sassaby control socket at %s\n", *controlSocket)
+	}
 	server, e := mount.Start(point, s, uint32(mask), *debug)
 	if e != nil {
 		return e
@@ -148,6 +178,15 @@ func run(args []string) error {
 	server.Wait()
 	close(done)
 	return nil
+}
+
+// under reports whether child is inside parent.
+func under(parent, child string) bool {
+	if parent == child {
+		return true
+	}
+	rel, err := filepath.Rel(parent, child)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
 // stringList collects a repeatable flag.

@@ -88,6 +88,9 @@ type Store struct {
 	// testPersistHook, when set by a test, runs inside a commit while that
 	// table is locked. It exists so a test can prove what does not wait for it.
 	testPersistHook func()
+	// testFilterHook, when set by a test, runs inside DeleteWhere after the
+	// table lock is held and before the replacement is persisted.
+	testFilterHook func()
 }
 
 // tableLock serializes mutations of one table. refs keeps the map entry alive
