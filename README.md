@@ -29,6 +29,7 @@ Sassaby is a Linux filesystem implemented in Go with FUSE that exposes JSON Line
 - [Metadata and versions](#metadata-and-versions)
 - [Migrating a backing tree](#migrating-a-backing-tree)
 - [Reads](#reads)
+- [Predicate selection and transfer](#predicate-selection-and-transfer)
 - [Record count and atomic append helpers](#record-count-and-atomic-append-helpers)
 - [First and last positions and records](#first-and-last-positions-and-records)
 - [Writes and record creation](#writes-and-record-creation)
@@ -130,7 +131,9 @@ Live tests require `/dev/fuse`, `fusermount3`, Bash, and standard Linux utilitie
 - `cmd/sassaby`: foreground mount command and argument validation.
 - `internal/jsonvalue`: strict JSON streams, duplicate-key and Unicode checks, exact-decimal canonical encoding.
 - `internal/reference`: filenames, selectors, and version syntax.
-- `internal/store`: per-table serialized mutations, staged handles, metadata/version management, snapshots, atomic replacement, links, and namespace operations.
+- `internal/store`: per-table serialized mutations, staged handles, metadata/version management, snapshots, atomic replacement, predicate select/delete, links, and namespace operations.
+- `internal/predicate`: the constrained jq-style selection grammar.
+- `internal/control`: the local Unix control socket and its client.
 - `internal/mount`: go-fuse nodes, handles, and Linux integration tests.
 
 Directory inode identities derive from the backing device, inode and birth time,
@@ -366,6 +369,109 @@ trust `stat` — `cat`, `cp`, `tail` — therefore receive the record and can ob
 the version the usual way.
 
 Each open reader retains a consistent snapshot: data and metadata describe the same version. An open backing-file descriptor can supply this snapshot when all Sassaby mutations use replacement rather than in-place changes. Existing readers finish even after replacement or deletion; new opens after deletion return `ENOENT`.
+
+## Predicate selection and transfer
+
+A Sassaby collection is a live registry, not a permanent history log. When a
+record leaves the live set, the operator can move it to a flat per-issue log and
+delete it from the collection. The predicate commands are the supported way to
+do that; they are not a general jq.
+
+### Control socket
+
+Predicate selection and deletion run **inside the mount daemon**, under the
+table mutation lock, so a concurrent append cannot slip between the selection
+and the deletion. Start the daemon with a local control socket:
+
+```bash
+sassaby mount ~/data --source ~/sassaby-store \
+  --control-socket /run/user/1000/sassaby.sock
+```
+
+The socket must be outside the mount point and the backing store. It is created
+with mode `0600`, accepts only the mounting UID (`SO_PEERCRED`), and is removed
+on clean shutdown. The CLI resolves the socket from `--socket` or
+`SASSABY_SOCKET`.
+
+### Selection grammar
+
+A predicate is a dotted field path, an equality or inequality, and a literal.
+Comparisons combine with `and`, `or` and parentheses. An optional `select(...)`
+wrapper is accepted.
+
+```text
+.issue = "ayode-institute/codermerlin.academy-backend#8591"
+.ticket = 11 and .state = "failed"
+(.state = "queued" or .state = "active") and .ticket != 3
+```
+
+Strings accept single or double quotes; numbers compare by exact-decimal value,
+so `11`, `11.0` and `1.1e1` are equal. A missing field makes `=` false and
+`!=` true. There are no functions, arithmetic, regular expressions, pipes or
+code execution.
+
+### Reading
+
+```bash
+# Matching JSONL records
+sassaby select --socket "$SOCK" --where '.issue = "o/p#1"' _index/@pendingLeases
+
+# One envelope with the source version
+sassaby select --socket "$SOCK" --where '.issue = "o/p#1"' --json _index/@pendingLeases
+```
+
+A select response carries the table `version`; pair it with `--if-version` for a
+conditional delete.
+
+### Deleting
+
+```bash
+sassaby delete --socket "$SOCK" \
+  --where '.issue = "o/p#1"' \
+  --if-version "$VERSION" \
+  _index/@pendingLeases
+```
+
+The delete is evaluated under the table lock. A stale `--if-version` returns
+`ESTALE` and changes nothing. Without `--if-version`, the current matching
+records are deleted; use the versioned form when the caller selected them first.
+
+### Transferring to a flat issue log
+
+```bash
+sassaby transfer --socket "$SOCK" \
+  --where '.issue = "o/p#1"' \
+  --to ~/eland/o-p/1/logs/leases.jsonl \
+  --mkdir \
+  _index/@pendingLeases
+```
+
+`transfer` is **log first, delete second**:
+
+1. select the matching records and the source version;
+2. append records not already present in the destination, by canonical JSON line;
+3. fsync the destination;
+4. delete the selected records if the collection is still that version.
+
+The destination is a plain file chosen by the CLI; the daemon never writes
+outside the store. There is no cross-file transaction: a crash after the log
+write can leave the records in both places, and a retry deduplicates the log
+before retrying the delete. A concurrent append changes the version, so the
+delete is refused with `ESTALE`; rerun the transfer.
+
+### Protocol
+
+The control protocol is newline-delimited JSON, version 1, one request per
+connection:
+
+```json
+{"v":1,"op":"select","path":"_index/@pendingLeases","where":".issue=\"o/p#1\""}
+{"v":1,"op":"delete","path":"_index/@pendingLeases","where":".issue=\"o/p#1\"","ifVersion":"..."}
+```
+
+The response carries `version`, `records`, `count`, and, on failure, a stable
+`errno` (`ENOENT`, `ESTALE`, `EINVAL`, `EACCES`, `EFBIG`, `EIO`) and a message.
+Requests are limited to 64 KiB and responses to 16 MiB.
 
 ## Record count and atomic append helpers
 
