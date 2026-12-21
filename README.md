@@ -19,6 +19,7 @@ Sassaby is a Linux filesystem implemented in Go with FUSE that exposes JSON Line
 ## Contents
 
 - [Records are the caller's business](#records-are-the-callers-business)
+- [Configuration files](#configuration-files)
 - [Build and install](#build-and-install)
 - [Tests](#tests)
 - [Implementation layout](#implementation-layout)
@@ -44,6 +45,7 @@ Sassaby is a Linux filesystem implemented in Go with FUSE that exposes JSON Line
 - [Checked writes and error diagnostics](#checked-writes-and-error-diagnostics)
 - [Versioning and support](#versioning-and-support)
 - [License and contribution policy](#license-and-contribution-policy)
+- [About ĀYŌDÈ](#about-āyōdè)
 
 ## Records are the caller's business
 
@@ -67,16 +69,17 @@ sassaby mount ~/sassaby/registry --source ./store \
 ```
 
 `--redact-env NAME` resolves NAME from the launching environment; `--redact-value
-LABEL=VALUE` supplies a literal. A write whose bytes contain one is refused — the
-store never rewrites content, so a writer's own digest stays valid — and the refusal
-names the file and the secret's label. Values shorter than eight characters are
-ignored, because a redactor that mangles innocent text gets switched off. The
-`redact` package is public and generic, so a writer that seals a record can redact
-before sealing with the same implementation.
+LABEL=VALUE` supplies a literal. A write whose bytes contain one is refused with
+`EACCES` — the store never rewrites content, so a writer's own digest stays valid.
+The store API's error names the backing file and the secret's label, but the mount
+boundary reports only `EACCES`, so the label is not surfaced to the client.
+Values shorter than eight bytes are ignored, because a redactor that mangles
+innocent text gets switched off. The `redact` package is public and generic, so a
+writer that seals a record can redact before sealing with the same implementation.
 
 ## Configuration files
 
-Sassaby has no configuration file. The registry root is a launch parameter; the directory grammar and the row contracts are the whole configuration surface.
+Sassaby has no configuration file. The backing root is a launch parameter; the path grammar and the canonical JSONL record format are the whole configuration surface.
 
 ## Build and install
 
@@ -88,12 +91,13 @@ Requirements: Linux, Go 1.26 or newer, `fusermount3`, an accessible `/dev/fuse`,
 ./install.sh                # install missing prerequisites, test, build, install
 ```
 
-The installer supports apt, dnf, pacman, zypper, and apk. Run it as your ordinary user; it invokes sudo only for system packages or loading the FUSE module. If distro Go is too old, it downloads an official Go distribution, verifies its published SHA-256 checksum, and installs it beneath `~/.local/lib/sassaby`. The executable goes to `~/.local/bin/sassaby`; override with `SASSABY_BIN_DIR`. Package/tool installation does not automatically grant a container access to the host FUSE device.
+The installer supports apt, dnf, pacman, zypper, and apk. Run it as your ordinary user; it invokes sudo only for system packages or loading the FUSE module. If distro Go is too old, it downloads an official Go distribution, verifies its published SHA-256 checksum, and installs it beneath `~/.local/lib/sassaby`. The executable goes to `~/.local/bin/sassaby`; override with `SASSABY_BIN_DIR`. Package/tool installation does not automatically grant a container access to the host FUSE device. `install.sh` installs only `sassaby`; build `sassaby-migrate` separately before converting a tree.
 
 Build manually:
 
 ```bash
 go build -trimpath -o bin/sassaby ./cmd/sassaby
+go build -trimpath -o bin/sassaby-migrate ./cmd/sassaby-migrate
 ./bin/sassaby mount ~/data --source ~/sassaby-store
 # In another terminal:
 mkdir -p ~/data/alpha/bravo
@@ -110,8 +114,11 @@ Options:
 |---|---|---|
 | `--source PATH` | Required | Backing root |
 | `--max-padding N` | `1048576` | Aggregate implicit filler entries per commit; zero disables gaps |
-| `--max-bytes N` | `67108864` | Maximum input or backing-file data bytes |
+| `--max-bytes N` | `67108864` | Maximum input or backing-file data bytes; minimum 1024 |
 | `--debug` | Off | FUSE protocol tracing |
+| `--control-socket PATH` | None | Local control socket for predicate clients; a clean absolute path outside both the mount point and the backing root |
+| `--redact-env NAME` | None | Refuse a write containing this environment variable's value (repeatable) |
+| `--redact-value LABEL=VALUE` | None | Refuse a write containing this literal value (repeatable; prefer `--redact-env`) |
 
 The current engine stages writes and read snapshots in memory. The byte limit bounds individual handles/files, not total daemon memory. JSON nesting is limited to 1,024 containers for resource safety.
 
@@ -128,13 +135,15 @@ Live tests require `/dev/fuse`, `fusermount3`, Bash, and standard Linux utilitie
 
 ## Implementation layout
 
-- `cmd/sassaby`: foreground mount command and argument validation.
+- `cmd/sassaby`: the mount daemon, the checked `write` client, and the `select`/`delete`/`transfer` control clients. `cmd/sassaby-migrate`: one-pass conversion to the table metadata attribute.
 - `internal/jsonvalue`: strict JSON streams, duplicate-key and Unicode checks, exact-decimal canonical encoding.
 - `internal/reference`: filenames, selectors, and version syntax.
 - `internal/store`: per-table serialized mutations, staged handles, metadata/version management, snapshots, atomic replacement, predicate select/delete, links, and namespace operations.
+- `internal/tablemeta`: the `user.sassaby.table` attribute encoding.
 - `internal/predicate`: the constrained jq-style selection grammar.
 - `internal/control`: the local Unix control socket and its client.
 - `internal/mount`: go-fuse nodes, handles, and Linux integration tests.
+- `redact` (module root): the shared redaction implementation.
 
 Directory inode identities derive from the backing device, inode and birth time,
 so kernel cache eviction preserves identity while replacement or recreation
@@ -196,7 +205,7 @@ Paths compose the following selectors:
 | `@charlie[3][""]` | Empty key |
 | `@charlie[3].name=TOKEN` | Reference with an expected file version |
 
-The first index selects a JSONL record; subsequent indices select array elements. Indices are nonnegative decimal integers. Leading zeros are allowed: `[003]` means `[3]`. Negative indices return `ENOENT`. Other malformed selector syntax returns `EINVAL`.
+The first index selects a JSONL record; subsequent indices select array elements. Indices are nonnegative decimal integers. Leading zeros are allowed: `[003]` means `[3]`. Negative indices return `ENOENT`. Other malformed selector syntax returns `EINVAL`; an index larger than a 64-bit unsigned integer returns `EFBIG`.
 
 Dot keys match `[A-Za-z][A-Za-z0-9_]*`, including camelCase names such as `dataValue`. Other allowed keys require a bracket selector containing a JSON string, with JSON escaping. For example, `["first\nname"]` addresses a key containing a newline. Reserved symbols remain prohibited even in quoted keys.
 
@@ -222,7 +231,7 @@ ls ~/data/alpha/bravo
 
 `@charlie` is a regular virtual file, not a directory. Indexed and nested selectors are directly addressable but are not enumerated by `ls`. Use `cat`, `head`, `tail`, or JSON tools to explore contents.
 
-Unsupported backing entries, such as `notes.txt` or directory `Alpha`, are hidden from listings and left untouched. Hidden entries still count when deciding whether a backing directory is empty.
+Unsupported backing entries, such as `notes.txt` or directory `host.example`, are hidden from listings and left untouched. Hidden entries still count when deciding whether a backing directory is empty.
 
 ## JSON values and canonicalization
 
@@ -312,19 +321,22 @@ bytes by reading backing storage directly.
 
 ## Migrating a backing tree
 
-The pre-attribute format kept the version in a trailing `_metadata` record. That
-record is no longer read or written, so an existing tree must be converted once:
+The pre-attribute format kept the version in a trailing `_metadata` record. The
+store no longer reads or writes that record as metadata, so an existing tree must
+be converted once:
 
 ```bash
-sassaby-migrate ~/sassaby-store              # report only
-sassaby-migrate --apply ~/sassaby-store      # convert
+sassaby-migrate [--apply] [--max-bytes N] [--quiet] ~/sassaby-store
 ```
 
+Without `--apply` it reports what it would do and changes nothing.
+
 The run takes the store's exclusive lock, so stop any Sassaby instance serving
-the tree first. For every table it removes the trailing metadata record and
-records the version, data length and record count in the attribute. Each table's
-version is preserved, so a token obtained before the conversion remains valid
-afterwards.
+the tree first. For every legacy table it removes the trailing metadata record and
+records the version, data length and record count in the attribute; a canonical
+table without a trailing record is converted by adding the attribute, and an
+already-converted table is left unchanged. Each table's version is preserved, so
+a token obtained before the conversion remains valid afterwards.
 
 The conversion is per-file atomic: the new content is written beside the
 original, the attribute is set on that inode, the file is synced, and one rename
@@ -379,9 +391,10 @@ do that; they are not a general jq.
 
 ### Control socket
 
-Predicate selection and deletion run **inside the mount daemon**, under the
-table mutation lock, so a concurrent append cannot slip between the selection
-and the deletion. Start the daemon with a local control socket:
+Predicate **deletion** runs inside the mount daemon, under the table mutation
+lock, selecting and deleting in one critical section, so a concurrent append
+cannot slip between the selection and the deletion. A standalone `select` takes
+no lock and reads one snapshot. Start the daemon with a local control socket:
 
 ```bash
 sassaby mount ~/data --source ~/sassaby-store \
@@ -390,19 +403,19 @@ sassaby mount ~/data --source ~/sassaby-store \
 
 The socket must be outside the mount point and the backing store. It is created
 with mode `0600`, accepts only the mounting UID (`SO_PEERCRED`), and is removed
-on clean shutdown. The CLI resolves the socket from `--socket` or
-`SASSABY_SOCKET`.
+on clean shutdown. The predicate CLI (`select`, `delete`, `transfer`) resolves the socket from `--socket` or `SASSABY_SOCKET`; `mount` takes `--control-socket`.
 
 ### Selection grammar
 
-A predicate is a dotted field path, an equality or inequality, and a literal.
-Comparisons combine with `and`, `or` and parentheses. An optional `select(...)`
-wrapper is accepted.
+A predicate is a dotted field path, an equality (`=` or `==`) or inequality
+(`!=`), and a string, number, boolean or `null` literal. Comparisons combine with
+`and`, `or` and parentheses. An optional `select(...)` wrapper is accepted.
 
 ```text
 .issue = "ayode-institute/codermerlin.academy-backend#8591"
 .ticket = 11 and .state = "failed"
 (.state = "queued" or .state = "active") and .ticket != 3
+.done = true and .error = null
 ```
 
 Strings accept single or double quotes; numbers compare by exact-decimal value,
@@ -435,6 +448,8 @@ sassaby delete --socket "$SOCK" \
 The delete is evaluated under the table lock. A stale `--if-version` returns
 `ESTALE` and changes nothing. Without `--if-version`, the current matching
 records are deleted; use the versioned form when the caller selected them first.
+`delete` and `transfer` also accept `--json` and `--quiet`; `transfer` accepts
+`--if-version`.
 
 ### Transferring to a flat issue log
 
@@ -455,11 +470,12 @@ sassaby transfer --socket "$SOCK" \
 
 The destination is a plain file chosen by the CLI; the daemon never writes
 outside the store. The daemon reports its backing and mount roots on an `info`
-request, and `transfer` refuses a destination under either one, so a typo cannot
-turn the flat log into a second write through the mount. There is no cross-file
-transaction: a crash after the log write can leave the records in both places,
-and a retry deduplicates the log before retrying the delete. A concurrent append
-changes the version, so the delete is refused with `ESTALE`; rerun the transfer.
+request, and `transfer` refuses a destination path lexically under either one, so
+a typo cannot turn the flat log into a second write through the mount. There is
+no cross-file transaction: a crash after the log write can leave the records in
+both places, and a retry deduplicates the log before retrying the delete. A
+concurrent append changes the version, so the delete is refused with `ESTALE`;
+rerun the transfer.
 
 ### Protocol
 
@@ -472,9 +488,10 @@ connection:
 {"v":1,"op":"delete","path":"_index/@pendingLeases","where":".issue=\"o/p#1\"","ifVersion":"..."}
 ```
 
-The response carries `version`, `records`, `count`, and, on failure, a stable
-`errno` (`ENOENT`, `ESTALE`, `EINVAL`, `EACCES`, `EFBIG`, `EIO`) and a message.
-Requests are limited to 64 KiB and responses to 16 MiB.
+The response carries `version` and, when non-empty, `records` and `count`
+(`info` carries `roots`); on failure it carries a stable `errno` (`ENOENT`,
+`ESTALE`, `EINVAL`, `EACCES`, `EFBIG`, `EIO`) and a message. Requests are
+limited to 64 KiB and responses to 16 MiB.
 
 ## Record count and atomic append helpers
 
@@ -633,7 +650,7 @@ If a file existed at writer-open time and is deleted before commit, reject with 
 
 Writes may arrive in multiple chunks. Stage them privately until close or explicit `fsync`, then validate and commit the complete input.
 
-- Failed commits leave existing data and namespace unchanged, including any files or padding that would otherwise have been created.
+- Failed commits that fail before publication leave existing data and namespace unchanged, including any files or padding that would otherwise have been created. A failure after the rename — for example a directory sync failure — can leave the new state visible; see the post-publication caveat under Implementation limits.
 - An unsuccessful `fsync` retains staged input for correction and retry.
 - A successful `fsync` marks the staged state committed. Close without additional writes does not commit again.
 - Close-time errors must be surfaced using appropriate FUSE flush handling; FUSE release errors cannot serve as the commit error channel.
@@ -738,10 +755,10 @@ These are errno values returned through the filesystem. The calling utility choo
 | `EINVAL` | Malformed syntax; invalid names/JSON/keys; duplicate keys; selector value-count violations; empty version token; directory version specifier |
 | `ESTALE` | Version mismatch or missing versioned target; previously existing write target deleted before commit |
 | `EIO` | Malformed backing data encountered during validation or partial access |
-| `EFBIG` | Aggregate implicit padding exceeds configured limit |
+| `EFBIG` | Aggregate implicit padding exceeds configured limit; an input or backing file exceeds `--max-bytes`; an index overflows |
 | `ENOTDIR` | Regular backing file blocks a required directory component |
 | `ENOTEMPTY` | Directory still contains entries, including hidden unsupported entries |
-| `EACCES` | Symbolic link resolves outside backing root |
+| `EACCES` | Symbolic link resolves outside backing root; a write contains a declared secret |
 | `ELOOP` | Symbolic-link loop or excessive traversal |
 
 Selector renames return `EOPNOTSUPP`; selector appends return `EINVAL`; hard-link mutation rejection returns `EMLINK`.
@@ -773,7 +790,7 @@ Implemented tests cover the core cases below; crash fault injection and every po
 - Nested writes and replacement, aggregate null padding limits, pretty-printed multi-value input, and all-or-nothing validation.
 - Conditional reads and mutations, concurrent independent updates, index shifts, same-content versions, and conditional rename checks.
 - Snapshot reads during replacement/deletion; chunked writes; fsync retries; repeated flushes; append commits without duplication.
-- Missing-parent rejection, explicit directory creation, symlink lifecycle, failed-operation cleanup, durability/recovery fault injection, and permission/ACL/xattr preservation.
+- Missing-parent rejection, explicit directory creation, symlink lifecycle, failed-operation cleanup, durability/recovery fault injection, and permission/mode/xattr preservation (ACL preservation is implemented but not exercised by the current tests).
 - Symlink boundaries and aliases, dangling links, loops, relative-link moves, and hard-link mutation rejection.
 - Real shell integration using cat, redirection, append, rm, mv, touch, stat, and directory listings—not just direct callback tests.
 
@@ -816,16 +833,21 @@ or implicit padding. Applications using file descriptors should check
 write, fsync, and close; they can correct rejected staging by truncating and
 writing valid input again.
 
-Version references now use `=TOKEN`; the former `!TOKEN` and `~TOKEN` syntaxes are rejected. Existing stored hashes and metadata are unchanged. Index selectors remain `[n]`; parentheses are not supported and would also require shell quoting.
+Version references now use `=TOKEN`; the former `!TOKEN` and `~TOKEN` syntaxes are rejected. Existing stored version tokens are unchanged, but the metadata location moved to the `user.sassaby.table` attribute; see [Migrating a backing tree](#migrating-a-backing-tree). Index selectors remain `[n]`; parentheses are not supported and would also require shell quoting.
 
 ## Versioning and support
 
 Releases are tagged on `main` and the module path is
 `github.com/ayode-institute/sassaby`, so `go get` resolves the latest tag and
 [pkg.go.dev](https://pkg.go.dev/github.com/ayode-institute/sassaby) renders the
-exported package: `redact`, the implementation of value redaction this project
-shares with the rest of the fleet. Everything under `internal/` is private and may
-change in any release.
+exported packages: the root `sassaby` package (`LicenseText`) and `redact`, the
+implementation of value redaction this project shares with the rest of the fleet.
+Everything under `internal/` is private and may change in any release.
+
+The predicate control surface (`select`, `delete`, `transfer`,
+`--control-socket`) and per-table locking are on `main` after `v0.5.0`;
+`go get`/`go install ...@latest` still yields `v0.5.0`, so use `@main` until a
+release includes them.
 
 This is an initial implementation: no long-term support series, deprecation window,
 or compatibility promise is offered yet. The guarantees stated in this README are
@@ -851,7 +873,9 @@ The binary embeds the full project license and those notices; display them with
 packages and preserve third-party notices when redistributing source.
 
 `make check` validates source headers as well as code and installer checks.
-The header check requires Python 3, which the installer already checks for.
+The header check requires Python 3; the installer checks for it only when it
+must bootstrap Go, so a host with a sufficient Go still needs Python 3 for
+`make check`.
 
 ## About ĀYŌDÈ
 
