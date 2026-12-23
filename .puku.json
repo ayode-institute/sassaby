@@ -1,0 +1,15 @@
+{
+  "curated_paths": [
+    "*.md",
+    "*.go",
+    "*.sh",
+    ".agents/",
+    "cmd/",
+    "internal/",
+    "redact/",
+    "tests/"
+  ],
+  "exclude_paths": [
+    ".agents/board/"
+  ]
+}
