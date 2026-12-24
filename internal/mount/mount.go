@@ -32,6 +32,7 @@ type Node struct {
 	Mask       uint32
 	Mountpoint string
 	Errors     *log.Logger
+	rejections *rejectionLog
 	pendingMu  sync.Mutex
 	pending    *Handle
 }
@@ -126,7 +127,7 @@ func (n *Node) Lookup(ctx context.Context, name string, out *fuse.EntryOut) (*fs
 			return existing, 0
 		}
 	}
-	child := &Node{Store: n.Store, Dir: dir, Mask: n.Mask, Mountpoint: n.Mountpoint, Errors: n.Errors}
+	child := &Node{Store: n.Store, Dir: dir, Mask: n.Mask, Mountpoint: n.Mountpoint, Errors: n.Errors, rejections: n.rejections}
 	return n.NewInode(ctx, child, stable), 0
 }
 func (n *Node) Getattr(ctx context.Context, f fs.FileHandle, out *fuse.AttrOut) syscall.Errno {
@@ -189,7 +190,7 @@ func (n *Node) Create(ctx context.Context, name string, flags, mode uint32, out 
 	a := n.placeholder(false)
 	a.Mode = syscall.S_IFREG | (mode & 0777)
 	fill(a, &out.Attr)
-	child := &Node{Store: n.Store, Mask: n.Mask, Mountpoint: n.Mountpoint, Errors: n.Errors}
+	child := &Node{Store: n.Store, Mask: n.Mask, Mountpoint: n.Mountpoint, Errors: n.Errors, rejections: n.rejections}
 	ino := n.NewInode(ctx, child, fs.StableAttr{Mode: syscall.S_IFREG})
 	handle := &Handle{h: h, attr: a, n: child}
 	child.pending = handle
@@ -432,5 +433,7 @@ func Start(point string, s *store.Store, mask uint32, debug bool, reporters ...*
 	if len(reporters) > 0 && reporters[0] != nil {
 		reporter = reporters[0]
 	}
-	return fs.Mount(point, &Node{Store: s, Dir: true, Mask: mask, Mountpoint: point, Errors: reporter}, &fs.Options{MountOptions: fuse.MountOptions{Name: "sassaby", FsName: "sassaby", Debug: debug, Options: []string{"default_permissions"}, DisableReadDirPlus: true, ExtraCapabilities: fuse.CAP_ATOMIC_O_TRUNC}, EntryTimeout: &zero, AttrTimeout: &zero, NegativeTimeout: &zero, NullPermissions: true})
+	root := &Node{Store: s, Dir: true, Mask: mask, Mountpoint: point, Errors: reporter}
+	root.rejections = newRejectionLog(reporter)
+	return fs.Mount(point, root, &fs.Options{MountOptions: fuse.MountOptions{Name: "sassaby", FsName: "sassaby", Debug: debug, Options: []string{"default_permissions"}, DisableReadDirPlus: true, ExtraCapabilities: fuse.CAP_ATOMIC_O_TRUNC}, EntryTimeout: &zero, AttrTimeout: &zero, NegativeTimeout: &zero, NullPermissions: true})
 }
