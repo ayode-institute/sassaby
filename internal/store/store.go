@@ -91,6 +91,9 @@ type Store struct {
 	// testFilterHook, when set by a test, runs inside DeleteWhere after the
 	// table lock is held and before the replacement is persisted.
 	testFilterHook func()
+	// testTransactionHook, when set by a test, runs at transaction journal and
+	// publication stages to simulate a crash.
+	testTransactionHook func(stage string, index int) error
 }
 
 // tableLock serializes mutations of one table. refs keeps the map entry alive
@@ -144,7 +147,13 @@ func New(source string, opts Options) (*Store, error) {
 		root.Close()
 		return nil, e
 	}
-	return &Store{root: root, rootPath: abs, lock: lock, opts: opts, locks: map[string]*tableLock{}, epochs: map[string]uint64{}}, nil
+	s := &Store{root: root, rootPath: abs, lock: lock, opts: opts, locks: map[string]*tableLock{}, epochs: map[string]uint64{}}
+	if e = s.recoverTransactions(); e != nil {
+		_ = s.root.Close()
+		_ = s.lock.Close()
+		return nil, e
+	}
+	return s, nil
 }
 
 // probeAttributes refuses a backing filesystem that cannot record a table's

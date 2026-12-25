@@ -116,7 +116,7 @@ Options:
 | `--max-padding N` | `1048576` | Aggregate implicit filler entries per commit; zero disables gaps |
 | `--max-bytes N` | `67108864` | Maximum input or backing-file data bytes; minimum 1024 |
 | `--debug` | Off | FUSE protocol tracing |
-| `--control-socket PATH` | None | Local control socket for predicate clients; a clean absolute path outside both the mount point and the backing root |
+| `--control-socket PATH` | None | Local control socket for predicate and transaction clients; a clean absolute path outside both the mount point and the backing root |
 | `--redact-env NAME` | None | Refuse a write containing this environment variable's value (repeatable) |
 | `--redact-value LABEL=VALUE` | None | Refuse a write containing this literal value (repeatable; prefer `--redact-env`) |
 
@@ -138,10 +138,10 @@ Live tests require `/dev/fuse`, `fusermount3`, Bash, and standard Linux utilitie
 - `cmd/sassaby`: the mount daemon, the checked `write` client, and the `select`/`delete`/`transfer` control clients. `cmd/sassaby-migrate`: one-pass conversion to the table metadata attribute.
 - `internal/jsonvalue`: strict JSON streams, duplicate-key and Unicode checks, exact-decimal canonical encoding.
 - `internal/reference`: filenames, selectors, and version syntax.
-- `internal/store`: per-table serialized mutations, staged handles, metadata/version management, snapshots, atomic replacement, predicate select/delete, links, and namespace operations.
+- `internal/store`: per-table serialized mutations, staged handles, metadata/version management, snapshots, atomic replacement, predicate select/delete, control-socket transactions and redo recovery, links, and namespace operations.
 - `internal/tablemeta`: the `user.sassaby.table` attribute encoding.
 - `internal/predicate`: the constrained jq-style selection grammar.
-- `internal/control`: the local Unix control socket and its client.
+- `internal/control`: the local Unix control socket and its client, including the `transact` operation.
 - `internal/mount`: go-fuse nodes, handles, and Linux integration tests.
 - `redact` (module root): the shared redaction implementation.
 
@@ -486,12 +486,82 @@ connection:
 {"v":1,"op":"info"}
 {"v":1,"op":"select","path":"_index/@pendingLeases","where":".issue=\"o/p#1\""}
 {"v":1,"op":"delete","path":"_index/@pendingLeases","where":".issue=\"o/p#1\"","ifVersion":"..."}
+{"v":1,"op":"transact","ops":[{"op":"get","path":"_index/@pendingLeases"}]}
 ```
 
 The response carries `version` and, when non-empty, `records` and `count`
-(`info` carries `roots`); on failure it carries a stable `errno` (`ENOENT`,
-`ESTALE`, `EINVAL`, `EACCES`, `EFBIG`, `EIO`) and a message. Requests are
-limited to 64 KiB and responses to 16 MiB.
+(`info` carries `roots`); `transact` responses carry ordered `results`; on
+failure it carries a stable `errno` (`ENOENT`, `EEXIST`, `ESTALE`, `EINVAL`,
+`EACCES`, `ENOTDIR`, `EFBIG`, `EIO`) and a message. Requests are limited to
+64 KiB, `transact` requests to 256 operations, and responses to 16 MiB.
+
+### Transactions
+
+`transact` is one request/response primitive for an ordered batch of
+whole-table operations. There are no `begin`, `commit`, or `abort` sessions,
+snapshot handles, or streaming responses.
+
+```json
+{"v":1,"op":"transact","ops":[
+  {"op":"get","path":"_index/@leases"},
+  {"op":"create","path":"_index/@archive","records":[{"ticket":1}]},
+  {"op":"append","path":"_index/@archive","records":[{"ticket":2}]},
+  {"op":"put","path":"_index/@leases","records":[{"ticket":3}],"ifVersion":"TOKEN"},
+  {"op":"delete","path":"_index/@obsolete"}
+]}
+```
+
+Each operation names a whole-table path; selectors, helpers, and embedded
+version tokens return `EINVAL`. Internal symlinks resolve to whole tables the
+same way predicate control operations resolve them. The operations are:
+
+- `get`: returns the table's canonical `records`, current `version`, and
+  `count`; a missing table returns `ENOENT`.
+- `put`: replaces all records, creating the table when absent. `records` is
+  required and may be an empty array.
+- `create`: creates a table; an existing table returns `EEXIST`. `records` is
+  required.
+- `append`: appends `records`, creating the table when absent. An empty append
+  leaves an existing table unchanged and creates an empty table when absent.
+- `delete`: deletes the whole table and returns its prior `version` and record
+  `count`; a missing table returns `ENOENT`.
+- `ifVersion`: optional on `get`, `put`, `append`, and `delete`. It checks the
+  table's version at that point in the batch, including earlier in-batch
+  changes. A mismatch or a versioned missing table returns `ESTALE`; it is
+  rejected on `create`.
+- `records`: required for `create`, `put`, and `append`; forbidden for `get`
+  and `delete`. Each record is one JSON value and is canonicalized with the
+  same validation as a normal write; invalid JSON, duplicate keys, reserved
+  keys, and metadata records return `EINVAL`.
+
+The response is an ordered `results` array parallel to `ops`:
+
+```json
+{"results":[
+  {"op":"get","path":"_index/@leases","version":"...","records":[...],"count":3},
+  {"op":"append","path":"_index/@archive","version":"...","count":2}
+]}
+```
+
+`get` carries `records` when non-empty; every result carries `op`, `path`,
+`version`, and `count` (empty tables and deletes report `count` as the relevant
+record count).
+
+A transaction takes the store namespace read lock and all touched table locks
+in sorted path order, loads each table once, and applies operations in request
+order with read-your-writes inside the batch. All operations, redaction rules,
+per-table byte limits, and the full response size are validated before
+publication. If any operation fails, or the response exceeds 16 MiB, the
+request returns its error and no table changes.
+
+For a committed batch, final replacement files and a redo journal are staged
+under the hidden `.sassaby-transactions/` directory and fsynced before the
+commit point; publication then replaces or removes each table and syncs the
+affected directories. Startup recovery rolls a committed journal forward
+idempotently and removes incomplete pre-commit staging. Publication is
+per-table atomic replacement, so existing single-table snapshots remain
+consistent; a FUSE reader that opens several tables during a commit is not
+covered by a cross-table read lock.
 
 ## Record count and atomic append helpers
 
@@ -753,6 +823,7 @@ These are errno values returned through the filesystem. The calling utility choo
 |---|---|
 | `ENOENT` | Missing entries; invalid read traversal; negative indices; dangling-link reads |
 | `EINVAL` | Malformed syntax; invalid names/JSON/keys; duplicate keys; selector value-count violations; empty version token; directory version specifier |
+| `EEXIST` | Creating a table that already exists |
 | `ESTALE` | Version mismatch or missing versioned target; previously existing write target deleted before commit |
 | `EIO` | Malformed backing data encountered during validation or partial access |
 | `EFBIG` | Aggregate implicit padding exceeds configured limit; an input or backing file exceeds `--max-bytes`; an index overflows |
@@ -770,15 +841,17 @@ The initial implementation has the following explicit boundaries:
 - **Directories:** Missing directories return `ENOENT` and are never created by file writes, renames, or symlink creation. Create them explicitly with `mkdir -p`. There is no implicit-directory compatibility mode.
 - **Close versus duplicated descriptors:** FUSE sends flush requests for individual descriptor closes, without identifying the final close of a shared open description. The adapter uses `/proc/<pid>/fd` to avoid publishing Bash's preliminary empty redirection flush. Nonempty flushes are commit boundaries. Arbitrary duplicated/forked-handle transaction boundaries are not guaranteed; use a single descriptor and explicit `fsync` for reliable commit/error handling. Unreadable procfs or several independent opens of the same path in one process can make empty-flush detection ambiguous. Release discards staging; it never silently commits unreportable errors.
 - **Shell exit status:** sequential writes reject definitively invalid JSON during `write()`, so inputs such as bare `julia` produce an immediate shell error. Incomplete JSON, version conflicts, and other commit-time failures can still escape shell builtin exit-status reporting. Use `sassaby write` for checked writes. Rejected write/flush/fsync operations are logged to the daemon’s stderr even without `--debug`; repeated identical errors on a handle are suppressed. Identical rejection lines repeated within the same UTC minute are aggregated: the first occurrence is logged immediately, and when the minute closes a summary line carries the total count as `(x N)`.
-- **Crash recovery:** replacement files are synced before rename; affected directories are synced before success. Pre-publication failures clean up temporary files. A crash can leave hidden temporary files; there is no startup journal/recovery sweep yet. If a directory sync fails after publication, the new state may already be visible: the operation returns an error and further mutations are blocked until remount. It cannot truthfully promise rollback after that publication point.
+- **Crash recovery:** replacement files are synced before rename; affected directories are synced before success. Pre-publication failures clean up temporary files. A crash can leave hidden temporary files for single-table operations; a committed `transact` batch leaves a redo journal under `.sassaby-transactions/`, and startup recovery rolls it forward or removes incomplete pre-commit staging. If a directory sync fails after publication, the new state may already be visible: the operation returns an error and further mutations are blocked until remount. It cannot truthfully promise rollback after that publication point.
 - **External backing edits:** edit only while unmounted, remove the metadata attribute, and remount. Internal symlink resolution is constrained with root-relative filesystem operations, but concurrent external writers are outside the snapshot/locking contract. Recorded versions are trusted by design.
 - **Open writers and renames:** this implementation conservatively returns `ESTALE` after a target is renamed, deleted, or replaced by a namespace rename. Reads already opened keep their snapshot. This resolves the deferred writer-rename behavior conservatively rather than silently recreating the old path.
 - **Metadata/permission APIs:** ownership, mode, ACLs, and xattrs are preserved on replacements. `chmod` and timestamps are supported for base files; arbitrary ownership changes and mounted xattr editing are not exposed. Multiuser mounts are not enabled. Synthetic file ACL authorization is not advertised as a multiuser interface.
-- **Performance:** a table's version, committed length and record count come from its metadata attribute, so `stat`, directory lookups, `._count`, `._first`, `._last` and version preconditions cost one open and one `getxattr` rather than a parse or a full read. Appends still rewrite the table: a commit reads the current data, appends the canonical record, and publishes a replacement. Selector reads parse the table. A mutation serializes only against mutations of the same table and against namespace operations; reads take no store lock, because a read is one open of one inode.
+- **Performance:** a table's version, committed length and record count come from its metadata attribute, so `stat`, directory lookups, `._count`, `._first`, `._last` and version preconditions cost one open and one `getxattr` rather than a parse or a full read. Appends still rewrite the table: a commit reads the current data, appends the canonical record, and publishes a replacement. Selector reads parse the table. A mutation serializes only against mutations of the same table and against namespace operations; reads take no store lock, because a read is one open of one inode. A `transact` batch serializes against every touched table and namespace operation and takes the namespace read lock across its prepare, publish, and recovery boundary.
+
+- **Transactions:** `transact` publishes each table by atomic replacement under the sorted table locks, with the durable redo journal described under [Transactions](#transactions). It does not add a cross-table reader lock or a FUSE transaction session; readers that open several tables during a commit can observe different generations.
 
 String encoding follows Go's JSON encoder with HTML escaping disabled (required JSON escapes and deterministic escapes for U+2028/U+2029 remain). Scientific notation uses lowercase `e`, no plus sign, no leading exponent zeros, one nonzero digit before the decimal point, and no trailing fractional zeros. Zero is `0`. The hash input is the canonical data lines including each terminating LF; zero records hash the empty byte sequence.
 
-There is no general user-facing multi-file transaction API in this version.
+Multi-table atomic batches are available to control-socket clients through `transact`; the filesystem path retains per-table mutation guarantees only.
 
 ## Suggested acceptance coverage
 
@@ -791,6 +864,7 @@ Implemented tests cover the core cases below; crash fault injection and every po
 - Conditional reads and mutations, concurrent independent updates, index shifts, same-content versions, and conditional rename checks.
 - Snapshot reads during replacement/deletion; chunked writes; fsync retries; repeated flushes; append commits without duplication.
 - Missing-parent rejection, explicit directory creation, symlink lifecycle, failed-operation cleanup, durability/recovery fault injection, and permission/mode/xattr preservation (ACL preservation is implemented but not exercised by the current tests).
+- Control-socket `transact` batches: ordered read-your-writes, versioned rollback, create/append/delete combinations, canonical validation, redaction and byte-limit refusals, operation/response bounds before publication, journal replay after crashes at each publication stage, and concurrent opposite-order batches.
 - Symlink boundaries and aliases, dangling links, loops, relative-link moves, and hard-link mutation rejection.
 - Real shell integration using cat, redirection, append, rm, mv, touch, stat, and directory listings—not just direct callback tests.
 
@@ -844,10 +918,10 @@ exported packages: the root `sassaby` package (`LicenseText`) and `redact`, the
 implementation of value redaction this project shares with the rest of the fleet.
 Everything under `internal/` is private and may change in any release.
 
-The predicate control surface (`select`, `delete`, `transfer`,
-`--control-socket`) and per-table locking are on `main` after `v0.5.0`;
-`go get`/`go install ...@latest` still yields `v0.5.0`, so use `@main` until a
-release includes them.
+The predicate and transaction control surface (`select`, `delete`, `transfer`,
+the `transact` protocol operation, `--control-socket`) and per-table locking are
+on `main` after `v0.5.0`; `go get`/`go install ...@latest` still yields
+`v0.5.0`, so use `@main` until a release includes them.
 
 This is an initial implementation: no long-term support series, deprecation window,
 or compatibility promise is offered yet. The guarantees stated in this README are
