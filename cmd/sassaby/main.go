@@ -55,7 +55,7 @@ func run(args []string) error {
 	padding := f.Uint64("max-padding", store.DefaultPadding, "maximum aggregate padding entries per commit")
 	limit := f.Int64("max-bytes", store.DefaultMaxBytes, "maximum input/backing file bytes")
 	debug := f.Bool("debug", false, "trace FUSE requests")
-	controlSocket := f.String("control-socket", "", "absolute Unix socket for predicate select/delete clients")
+	controlSocket := f.String("control-socket", "", "absolute Unix socket for predicate and transaction control clients")
 	var redactEnv, redactPairs stringList
 	f.Var(&redactEnv, "redact-env", "environment name whose value must never be persisted (repeatable)")
 	f.Var(&redactPairs, "redact-value", "LABEL=VALUE that must never be persisted (repeatable; prefer --redact-env)")

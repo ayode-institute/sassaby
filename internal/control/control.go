@@ -4,10 +4,11 @@
 // Licensed under the MIT License. See LICENSE in the repository root.
 // https://ayode.institute
 
-// Package control exposes Sassaby's predicate operations to local clients over
-// a Unix domain socket. The socket is the only supported control boundary: the
-// mount daemon owns the store and its per-table mutation locks, so predicate
-// selection and deletion must execute there rather than in a client process.
+// Package control exposes Sassaby's predicate and transaction operations to
+// local clients over a Unix domain socket. The socket is the only supported
+// control boundary: the mount daemon owns the store and its per-table mutation
+// locks, so selection, deletion and transactions must execute there rather
+// than in a client process.
 package control
 
 import (
@@ -37,28 +38,31 @@ const ProtocolVersion = 1
 const SocketMode os.FileMode = 0600
 
 const (
-	maxRequestBytes  = 64 << 10
-	maxResponseBytes = 16 << 20
-	ioTimeout        = 30 * time.Second
+	maxRequestBytes   = 64 << 10
+	maxResponseBytes  = 16 << 20
+	maxTransactionOps = 256
+	ioTimeout         = 30 * time.Second
 )
 
 // Request is one control operation.
 type Request struct {
-	V         int    `json:"v"`
-	Op        string `json:"op"`
-	Path      string `json:"path"`
-	Where     string `json:"where,omitempty"`
-	IfVersion string `json:"ifVersion,omitempty"`
+	V         int                   `json:"v"`
+	Op        string                `json:"op"`
+	Path      string                `json:"path"`
+	Where     string                `json:"where,omitempty"`
+	IfVersion string                `json:"ifVersion,omitempty"`
+	Ops       []store.TransactionOp `json:"ops,omitempty"`
 }
 
 // Response is the result of one control operation.
 type Response struct {
-	Version string            `json:"version,omitempty"`
-	Roots   []string          `json:"roots,omitempty"`
-	Records []json.RawMessage `json:"records,omitempty"`
-	Count   int               `json:"count,omitempty"`
-	Errno   string            `json:"errno,omitempty"`
-	Error   string            `json:"error,omitempty"`
+	Version string                    `json:"version,omitempty"`
+	Roots   []string                  `json:"roots,omitempty"`
+	Records []json.RawMessage         `json:"records,omitempty"`
+	Count   int                       `json:"count,omitempty"`
+	Results []store.TransactionResult `json:"results,omitempty"`
+	Errno   string                    `json:"errno,omitempty"`
+	Error   string                    `json:"error,omitempty"`
 }
 
 // Error is a control-protocol failure carrying its errno name.
@@ -85,6 +89,10 @@ func errnoName(err error) string {
 		return "EINVAL"
 	case errors.Is(err, syscall.EACCES):
 		return "EACCES"
+	case errors.Is(err, syscall.EEXIST), errors.Is(err, os.ErrExist):
+		return "EEXIST"
+	case errors.Is(err, syscall.ENOTDIR):
+		return "ENOTDIR"
 	case errors.Is(err, syscall.EFBIG):
 		return "EFBIG"
 	default:
@@ -236,25 +244,66 @@ func (s *Server) handle(conn *net.UnixConn) {
 		writeResponse(conn, Response{Errno: "EINVAL", Error: "invalid request: " + err.Error()})
 		return
 	}
-	response := s.execute(request)
-	total := 0
-	for _, record := range response.Records {
-		total += len(record) + 1
-		if total > maxResponseBytes {
-			writeResponse(conn, Response{Errno: "EFBIG", Error: "response exceeds the control limit"})
-			return
-		}
+	if request.Op == "transact" {
+		s.handleTransact(conn, request)
+		return
 	}
+	response := s.execute(request)
+	encoded, err := encodeResponse(response)
+	if err != nil {
+		writeResponse(conn, Response{Errno: errnoName(err), Error: responseError(err)})
+		return
+	}
+	_, _ = conn.Write(encoded)
+}
+
+func encodeResponse(response Response) ([]byte, error) {
 	encoded, err := json.Marshal(response)
 	if err != nil {
-		writeResponse(conn, Response{Errno: "EIO", Error: "encode response: " + err.Error()})
-		return
+		return nil, fmt.Errorf("%w: encode response: %v", syscall.EIO, err)
 	}
 	if len(encoded)+1 > maxResponseBytes {
-		writeResponse(conn, Response{Errno: "EFBIG", Error: "response exceeds the control limit"})
+		return nil, syscall.EFBIG
+	}
+	return append(encoded, '\n'), nil
+}
+
+func responseError(err error) string {
+	if errors.Is(err, syscall.EFBIG) {
+		return "response exceeds the control limit"
+	}
+	return err.Error()
+}
+
+func (s *Server) handleTransact(conn *net.UnixConn, request Request) {
+	if request.V != ProtocolVersion {
+		writeResponse(conn, Response{Errno: "EINVAL", Error: fmt.Sprintf("unsupported protocol version %d", request.V)})
 		return
 	}
-	_, _ = conn.Write(append(encoded, '\n'))
+	if len(request.Ops) == 0 {
+		writeResponse(conn, Response{Errno: "EINVAL", Error: "transaction requires at least one operation"})
+		return
+	}
+	if len(request.Ops) > maxTransactionOps {
+		writeResponse(conn, Response{Errno: "EFBIG", Error: fmt.Sprintf("transaction exceeds %d operations", maxTransactionOps)})
+		return
+	}
+	prepared, err := s.store.PrepareTransaction(request.Ops)
+	if err != nil {
+		writeResponse(conn, Response{Errno: errnoName(err), Error: err.Error()})
+		return
+	}
+	defer prepared.Abort()
+	encoded, err := encodeResponse(Response{Results: prepared.Results()})
+	if err != nil {
+		writeResponse(conn, Response{Errno: errnoName(err), Error: responseError(err)})
+		return
+	}
+	if err := prepared.Commit(); err != nil {
+		writeResponse(conn, Response{Errno: errnoName(err), Error: err.Error()})
+		return
+	}
+	_, _ = conn.Write(encoded)
 }
 
 func (s *Server) execute(request Request) Response {
@@ -364,6 +413,15 @@ func (c *Client) Delete(path, where, ifVersion string) ([]json.RawMessage, strin
 		return nil, "", err
 	}
 	return response.Records, response.Version, nil
+}
+
+// Transact executes an ordered batch of whole-table operations atomically.
+func (c *Client) Transact(ops []store.TransactionOp) ([]store.TransactionResult, error) {
+	response, err := c.call(Request{V: ProtocolVersion, Op: "transact", Ops: ops})
+	if err != nil {
+		return nil, err
+	}
+	return response.Results, nil
 }
 
 func (c *Client) call(request Request) (Response, error) {
