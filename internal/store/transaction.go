@@ -485,7 +485,7 @@ func (s *Store) commitTransaction(changes []tableChange) error {
 		return err
 	}
 	if _, err = f.Write(encoded); err == nil {
-		err = f.Sync()
+		err = s.syncFile(f)
 	}
 	closeErr := f.Close()
 	if err == nil {
@@ -578,7 +578,7 @@ func (s *Store) stageTransactionFile(stagedRel string, change tableChange) error
 	if err := tablemeta.Set(f, change.meta); err != nil {
 		return err
 	}
-	return f.Sync()
+	return s.syncFile(f)
 }
 
 func (s *Store) publishJournal(txDir string, journal transactionJournal) error {

@@ -314,7 +314,7 @@ func (s *Store) Times(name string, atime, mtime *time.Time) error {
 	if e = unix.UtimesNanoAt(int(f.Fd()), "", ts, unix.AT_EMPTY_PATH); e != nil {
 		return e
 	}
-	return f.Sync()
+	return s.syncFile(f)
 }
 func (s *Store) Chmod(name string, mode uint32) error {
 	s.ns.RLock()
@@ -365,5 +365,5 @@ func (s *Store) Chmod(name string, mode uint32) error {
 	if e = unix.Fchmod(int(f.Fd()), mode); e != nil {
 		return e
 	}
-	return f.Sync()
+	return s.syncFile(f)
 }

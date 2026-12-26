@@ -25,6 +25,9 @@ func TestArguments(t *testing.T) {
 	if e := run([]string{"mount", "/tmp/mount", "--source", "/tmp/store", "--max-bytes", "-1"}); e == nil || !strings.Contains(e.Error(), "max-bytes") {
 		t.Fatal(e)
 	}
+	if e := run([]string{"mount", "--no-fsync"}); e == nil || strings.Contains(e.Error(), "flag provided but not defined") {
+		t.Fatalf("--no-fsync was not accepted: %v", e)
+	}
 }
 
 // The control socket must sit outside both the mount point and the backing
