@@ -23,6 +23,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 )
 
@@ -32,6 +33,11 @@ const DefaultMaxBytes int64 = 64 << 20
 type Options struct {
 	Padding  uint64
 	MaxBytes int64
+	// NoFSync skips every store fsync while keeping replacement, version,
+	// journal and recovery behavior. It provides process-crash durability only;
+	// an OS crash, power loss or filesystem failure may lose or reorder committed
+	// state. The default (false) is fully fsynced durability.
+	NoFSync bool
 	// Redactions, when set, is the enforcement point for the fleet's rule that no
 	// declared secret is ever persisted. A write whose bytes contain one is
 	// refused, naming the secret's label; the store never rewrites content, so a
@@ -72,6 +78,7 @@ type Store struct {
 	rootPath string
 	lock     *os.File
 	opts     Options
+	syncs    atomic.Int64
 
 	// mu guards the lock table, the epoch map and the fault, which are small,
 	// short-lived pieces of shared state. Table operations do not take it.
@@ -651,13 +658,36 @@ func (s *Store) List(name string) ([]Entry, error) {
 	}
 	return out, nil
 }
+
+// syncFile fsyncs one open file unless the explicit no-fsync durability mode
+// is enabled. Every store file fsync goes through this helper.
+func (s *Store) syncFile(f *os.File) error {
+	if s.opts.NoFSync {
+		return nil
+	}
+	if e := f.Sync(); e != nil {
+		return e
+	}
+	s.syncs.Add(1)
+	return nil
+}
+
+// syncDir fsyncs one directory unless the explicit no-fsync durability mode is
+// enabled. Every store directory fsync goes through this helper.
 func (s *Store) syncDir(p string) error {
+	if s.opts.NoFSync {
+		return nil
+	}
 	f, e := s.root.Open(p)
 	if e != nil {
 		return e
 	}
 	defer f.Close()
-	return f.Sync()
+	if e = f.Sync(); e != nil {
+		return e
+	}
+	s.syncs.Add(1)
+	return nil
 }
 func (s *Store) durable(p string) error {
 	if e := s.syncDir(p); e != nil {
@@ -739,7 +769,7 @@ func (s *Store) persist(p string, data []byte, meta tablemeta.Meta, mode, dirMod
 	if e = tablemeta.Set(f, meta); e != nil {
 		return e
 	}
-	if e = f.Sync(); e != nil {
+	if e = s.syncFile(f); e != nil {
 		return e
 	}
 	if e = parent.Rename(temp, path.Base(p)); e != nil {

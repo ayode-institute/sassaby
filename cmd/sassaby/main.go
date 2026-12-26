@@ -34,7 +34,7 @@ func run(args []string) error {
 		return nil
 	}
 	if len(args) == 0 || args[0] == "--help" || args[0] == "help" {
-		fmt.Println("Usage: sassaby --license (show project and dependency licenses)\n       sassaby mount MOUNTPOINT --source DIRECTORY [--control-socket PATH] [--max-padding 1048576] [--max-bytes 67108864] [--debug]\nRuns in the foreground. Unmount with fusermount3 -u MOUNTPOINT.\n       sassaby write [--append] PATH < input.json (validates input and checks commit errors)\n       sassaby select --socket PATH --where EXPR [--json] PATH\n       sassaby delete --socket PATH --where EXPR [--if-version TOKEN] [--json] PATH\n       sassaby transfer --socket PATH --where EXPR --to LOG [--mkdir] [--if-version TOKEN] [--json] PATH")
+		fmt.Println("Usage: sassaby --license (show project and dependency licenses)\n       sassaby mount MOUNTPOINT --source DIRECTORY [--control-socket PATH] [--max-padding 1048576] [--max-bytes 67108864] [--no-fsync] [--debug]\nRuns in the foreground. Unmount with fusermount3 -u MOUNTPOINT.\n       sassaby write [--append] PATH < input.json (validates input and checks commit errors)\n       sassaby select --socket PATH --where EXPR [--json] PATH\n       sassaby delete --socket PATH --where EXPR [--if-version TOKEN] [--json] PATH\n       sassaby transfer --socket PATH --where EXPR --to LOG [--mkdir] [--if-version TOKEN] [--json] PATH")
 		return nil
 	}
 	switch args[0] {
@@ -55,6 +55,7 @@ func run(args []string) error {
 	padding := f.Uint64("max-padding", store.DefaultPadding, "maximum aggregate padding entries per commit")
 	limit := f.Int64("max-bytes", store.DefaultMaxBytes, "maximum input/backing file bytes")
 	debug := f.Bool("debug", false, "trace FUSE requests")
+	noFSync := f.Bool("no-fsync", false, "skip all store fsync calls (process-crash durability only)")
 	controlSocket := f.String("control-socket", "", "absolute Unix socket for predicate and transaction control clients")
 	var redactEnv, redactPairs stringList
 	f.Var(&redactEnv, "redact-env", "environment name whose value must never be persisted (repeatable)")
@@ -144,7 +145,7 @@ func run(args []string) error {
 		}
 	}
 	s, e := store.New(sourceAbs, store.Options{Padding: *padding, MaxBytes: *limit,
-		Redactions: redact.New(secrets)})
+		NoFSync: *noFSync, Redactions: redact.New(secrets)})
 	if e != nil {
 		return e
 	}
