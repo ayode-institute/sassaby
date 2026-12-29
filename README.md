@@ -79,7 +79,7 @@ writer that seals a record can redact before sealing with the same implementatio
 
 ## Configuration files
 
-Sassaby has no configuration file. The backing root is a launch parameter; the path grammar and the canonical JSONL record format are the whole configuration surface.
+Sassaby has no configuration file. The backing root is a launch parameter; the path grammar and the canonical JSONL record format are the whole configuration surface. Following the Antelope user-configuration convention, any future Sassaby user configuration must live under `$XDG_CONFIG_HOME/sassaby/` (default `~/.config/sassaby/`), with `config.json` as the primary file.
 
 ## Build and install
 
